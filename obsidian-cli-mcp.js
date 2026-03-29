@@ -1,17 +1,619 @@
 #!/usr/bin/env node
-import { spawn } from "child_process";
+require("dotenv").config({ quiet: true });
+const { spawn } = require("child_process");
 
 const SERVER_NAME = "obsidian-cli-mcp";
-const SERVER_VERSION = "0.1.0";
+const SERVER_VERSION = "0.2.0";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26"];
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30000;
 const DEFAULT_READY_TIMEOUT_MS = 45000;
 const READY_POLL_INTERVAL_MS = 1500;
+const DEFAULT_VAULT_PATH = "";
+const FIXED_VAULT_PATH = (process.env.OBSIDIAN_VAULT_PATH || DEFAULT_VAULT_PATH).trim();
 
 let inputBuffer = Buffer.alloc(0);
 let resolvedCliCommand = null;
 let inputTransport = null;
+
+// ---------------------------------------------------------------------------
+// Tool registry — one entry per named MCP tool.
+//
+// Each tool has:
+//   name        — MCP tool name
+//   description — shown to the LLM
+//   inputSchema — JSON Schema for parameters
+//   buildArgs   — (params) => string[]  maps typed params to CLI arg tokens
+//
+// Vault targeting is injected by applyFixedVaultArgs() before every spawn.
+// File targeting follows the CLI convention:
+//   file=<name>  — wikilink-style (Obsidian resolves the match)
+//   path=<path>  — exact path from vault root, e.g. "Folder/Note.md"
+// ---------------------------------------------------------------------------
+
+const FORMAT_ENUM = ["json", "tsv", "csv", "paths", "count"];
+const FORMAT_BASIC = ["json", "tsv", "csv"];
+
+const TOOLS = [
+  // ── Files & Folders ────────────────────────────────────────────────────
+  {
+    name: "obsidian_files_list",
+    description: "List files in the vault. Optionally scope to a folder.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        folder: { type: "string", description: "Folder path relative to vault root (omit for all files)" },
+        format: { type: "string", enum: FORMAT_ENUM, description: "Output format (default: json)" }
+      },
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "files",
+      ...(p.folder ? [`folder=${p.folder}`] : []),
+      `format=${p.format ?? "json"}`
+    ]
+  },
+  {
+    name: "obsidian_folders_list",
+    description: "List all folders in the vault.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        format: { type: "string", enum: FORMAT_ENUM, description: "Output format (default: json)" }
+      },
+      additionalProperties: false
+    },
+    buildArgs: (p) => ["folders", `format=${p.format ?? "json"}`]
+  },
+  {
+    name: "obsidian_note_read",
+    description: "Read the full markdown content of a note. Use 'file' for wikilink-style name matching or 'path' for an exact vault-relative path.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file: { type: "string", description: "Note name (wikilink resolution)" },
+        path: { type: "string", description: "Exact path from vault root, e.g. 'Projects/MyNote.md'" }
+      },
+      additionalProperties: false
+    },
+    buildArgs: (p) => {
+      if (!p.file && !p.path) throw new Error("Either 'file' or 'path' is required");
+      return ["read", p.path ? `path=${p.path}` : `file=${p.file}`];
+    }
+  },
+  {
+    name: "obsidian_note_create",
+    description: "Create a new note in the vault.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Note title / filename (without .md)" },
+        content: { type: "string", description: "Initial markdown content" },
+        folder: { type: "string", description: "Folder path to create the note in" },
+        template: { type: "string", description: "Template name to apply" },
+        overwrite: { type: "boolean", description: "Overwrite if the note already exists (default: false)" }
+      },
+      required: ["name"],
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "create",
+      `name=${p.name}`,
+      ...(p.content !== undefined ? [`content=${p.content}`] : []),
+      ...(p.folder ? [`folder=${p.folder}`] : []),
+      ...(p.template ? [`template=${p.template}`] : []),
+      ...(p.overwrite ? ["overwrite"] : [])
+    ]
+  },
+  {
+    name: "obsidian_note_append",
+    description: "Append content to the end of a note. Targets the active file when neither 'file' nor 'path' is given.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        content: { type: "string", description: "Markdown content to append. Use \\n for newlines." },
+        file: { type: "string", description: "Note name (wikilink resolution)" },
+        path: { type: "string", description: "Exact path from vault root" },
+        inline: { type: "boolean", description: "Omit trailing newline after the appended content" }
+      },
+      required: ["content"],
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "append",
+      `content=${p.content}`,
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
+      ...(p.inline ? ["inline"] : [])
+    ]
+  },
+  {
+    name: "obsidian_note_prepend",
+    description: "Prepend content to the beginning of a note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        content: { type: "string", description: "Markdown content to prepend. Use \\n for newlines." },
+        file: { type: "string", description: "Note name (wikilink resolution)" },
+        path: { type: "string", description: "Exact path from vault root" },
+        inline: { type: "boolean", description: "Omit trailing newline after the prepended content" }
+      },
+      required: ["content"],
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "prepend",
+      `content=${p.content}`,
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
+      ...(p.inline ? ["inline"] : [])
+    ]
+  },
+  {
+    name: "obsidian_note_move",
+    description: "Move a note or folder to a new location. Obsidian automatically updates all internal links.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        destination: { type: "string", description: "Destination folder path (required)" },
+        file: { type: "string", description: "Note name to move" },
+        path: { type: "string", description: "Exact path of the note to move" }
+      },
+      required: ["destination"],
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "move",
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
+      `destination=${p.destination}`
+    ]
+  },
+  {
+    name: "obsidian_note_rename",
+    description: "Rename a note. Obsidian automatically updates all internal links.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        newname: { type: "string", description: "New note name (without .md)" },
+        file: { type: "string", description: "Current note name" },
+        path: { type: "string", description: "Exact path of the note to rename" }
+      },
+      required: ["newname"],
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "rename",
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
+      `newname=${p.newname}`
+    ]
+  },
+  {
+    name: "obsidian_note_delete",
+    description: "Delete a note (moves to trash by default). Pass permanent=true to skip the trash.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file: { type: "string", description: "Note name to delete" },
+        path: { type: "string", description: "Exact path of the note to delete" },
+        permanent: { type: "boolean", description: "Permanently delete instead of moving to trash" }
+      },
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "delete",
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
+      ...(p.permanent ? ["permanent"] : [])
+    ]
+  },
+
+  // ── Search ──────────────────────────────────────────────────────────────
+  {
+    name: "obsidian_search",
+    description: "Search the vault by text, tag, or property. Query syntax: plain text, [tag:name], [property:value].",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query. Examples: 'meeting notes', '[tag:project]', '[status:active]'" },
+        format: { type: "string", enum: ["json", "tsv", "csv", "paths"], description: "Output format (default: json)" },
+        limit: { type: "integer", minimum: 1, maximum: 500, description: "Maximum number of results (default: 50)" }
+      },
+      required: ["query"],
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "search",
+      `query=${p.query}`,
+      `format=${p.format ?? "json"}`,
+      ...(p.limit !== undefined ? [`limit=${p.limit}`] : [])
+    ]
+  },
+  {
+    name: "obsidian_search_context",
+    description: "Search the vault and return results with surrounding lines of context.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query" },
+        context: { type: "integer", minimum: 0, maximum: 20, description: "Lines of context around each match (default: 2)" }
+      },
+      required: ["query"],
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "search:context",
+      `query=${p.query}`,
+      ...(p.context !== undefined ? [`context=${p.context}`] : [])
+    ]
+  },
+
+  // ── Daily Notes ─────────────────────────────────────────────────────────
+  {
+    name: "obsidian_daily_read",
+    description: "Read the content of today's daily note.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false
+    },
+    buildArgs: () => ["daily:read"]
+  },
+  {
+    name: "obsidian_daily_path",
+    description: "Get the file path for today's daily note (returns the expected path even if the note has not been created yet).",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false
+    },
+    buildArgs: () => ["daily:path"]
+  },
+  {
+    name: "obsidian_daily_append",
+    description: "Append content to today's daily note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        content: { type: "string", description: "Markdown content to append. Use \\n for newlines." },
+        inline: { type: "boolean", description: "Omit trailing newline after appended content" }
+      },
+      required: ["content"],
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "daily:append",
+      `content=${p.content}`,
+      ...(p.inline ? ["inline"] : [])
+    ]
+  },
+  {
+    name: "obsidian_daily_prepend",
+    description: "Prepend content to the beginning of today's daily note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        content: { type: "string", description: "Markdown content to prepend. Use \\n for newlines." },
+        inline: { type: "boolean", description: "Omit trailing newline after prepended content" }
+      },
+      required: ["content"],
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "daily:prepend",
+      `content=${p.content}`,
+      ...(p.inline ? ["inline"] : [])
+    ]
+  },
+
+  // ── Tags & Links ─────────────────────────────────────────────────────────
+  {
+    name: "obsidian_tags_list",
+    description: "List all tags used in the vault, optionally with usage counts.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        counts: { type: "boolean", description: "Include the number of notes each tag appears in" },
+        format: { type: "string", enum: FORMAT_BASIC, description: "Output format (default: json)" }
+      },
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "tags",
+      `format=${p.format ?? "json"}`,
+      ...(p.counts ? ["counts"] : [])
+    ]
+  },
+  {
+    name: "obsidian_links",
+    description: "List all outgoing links from a note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file: { type: "string", description: "Note name" },
+        path: { type: "string", description: "Exact path from vault root" },
+        format: { type: "string", enum: ["json", "tsv", "csv", "paths"], description: "Output format (default: json)" }
+      },
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "links",
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
+      `format=${p.format ?? "json"}`
+    ]
+  },
+  {
+    name: "obsidian_backlinks",
+    description: "List all notes that link to a given note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file: { type: "string", description: "Note name" },
+        path: { type: "string", description: "Exact path from vault root" },
+        format: { type: "string", enum: ["json", "tsv", "csv", "paths"], description: "Output format (default: json)" }
+      },
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "backlinks",
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
+      `format=${p.format ?? "json"}`
+    ]
+  },
+  {
+    name: "obsidian_orphans",
+    description: "List notes that have no backlinks (isolated / orphaned notes).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        format: { type: "string", enum: FORMAT_ENUM, description: "Output format (default: json)" }
+      },
+      additionalProperties: false
+    },
+    buildArgs: (p) => ["orphans", `format=${p.format ?? "json"}`]
+  },
+  {
+    name: "obsidian_unresolved_links",
+    description: "List all unresolved (broken) links in the vault.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        format: { type: "string", enum: FORMAT_ENUM, description: "Output format (default: json)" }
+      },
+      additionalProperties: false
+    },
+    buildArgs: (p) => ["unresolved", `format=${p.format ?? "json"}`]
+  },
+
+  // ── Properties ───────────────────────────────────────────────────────────
+  {
+    name: "obsidian_properties",
+    description: "Get all frontmatter properties of a note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file: { type: "string", description: "Note name" },
+        path: { type: "string", description: "Exact path from vault root" },
+        format: { type: "string", enum: ["json", "yaml"], description: "Output format (default: json)" }
+      },
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "properties",
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
+      `format=${p.format ?? "json"}`
+    ]
+  },
+  {
+    name: "obsidian_property_set",
+    description: "Set a frontmatter property on a note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        property: { type: "string", description: "Property key name" },
+        value: { type: "string", description: "Property value" },
+        file: { type: "string", description: "Note name" },
+        path: { type: "string", description: "Exact path from vault root" }
+      },
+      required: ["property", "value"],
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "property:set",
+      `property=${p.property}`,
+      `value=${p.value}`,
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : [])
+    ]
+  },
+  {
+    name: "obsidian_property_remove",
+    description: "Remove a frontmatter property from a note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        property: { type: "string", description: "Property key name to remove" },
+        file: { type: "string", description: "Note name" },
+        path: { type: "string", description: "Exact path from vault root" }
+      },
+      required: ["property"],
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "property:remove",
+      `property=${p.property}`,
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : [])
+    ]
+  },
+
+  // ── Tasks ─────────────────────────────────────────────────────────────────
+  {
+    name: "obsidian_tasks",
+    description: "List tasks in the vault, or scoped to a file or folder. Filter by completion status.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file: { type: "string", description: "Scope to a specific note" },
+        path: { type: "string", description: "Exact path from vault root" },
+        folder: { type: "string", description: "Scope to a folder" },
+        done: { type: "boolean", description: "Show only completed tasks" },
+        pending: { type: "boolean", description: "Show only pending tasks" },
+        format: { type: "string", enum: FORMAT_BASIC, description: "Output format (default: json)" }
+      },
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "tasks",
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
+      ...(p.folder ? [`folder=${p.folder}`] : []),
+      ...(p.done ? ["done"] : []),
+      ...(p.pending ? ["pending"] : []),
+      `format=${p.format ?? "json"}`
+    ]
+  },
+
+  // ── Outline & Wordcount ──────────────────────────────────────────────────
+  {
+    name: "obsidian_outline",
+    description: "Get the heading outline and block structure of a note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file: { type: "string", description: "Note name" },
+        path: { type: "string", description: "Exact path from vault root" },
+        format: { type: "string", enum: FORMAT_BASIC, description: "Output format (default: json)" }
+      },
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "outline",
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
+      `format=${p.format ?? "json"}`
+    ]
+  },
+  {
+    name: "obsidian_wordcount",
+    description: "Count words in the vault or in a specific note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file: { type: "string", description: "Note name (omit to count the whole vault)" },
+        path: { type: "string", description: "Exact path from vault root" }
+      },
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "wordcount",
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : [])
+    ]
+  },
+
+  // ── Templates ────────────────────────────────────────────────────────────
+  {
+    name: "obsidian_templates_list",
+    description: "List all available templates in the vault.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        format: { type: "string", enum: FORMAT_BASIC, description: "Output format (default: json)" }
+      },
+      additionalProperties: false
+    },
+    buildArgs: (p) => ["templates", `format=${p.format ?? "json"}`]
+  },
+  {
+    name: "obsidian_template_insert",
+    description: "Insert a template into a note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Template name" },
+        file: { type: "string", description: "Target note name" },
+        path: { type: "string", description: "Exact path of the target note" }
+      },
+      required: ["name"],
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "template:insert",
+      `name=${p.name}`,
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : [])
+    ]
+  },
+
+  // ── Vault & Recents ──────────────────────────────────────────────────────
+  {
+    name: "obsidian_vaults_list",
+    description: "List all registered Obsidian vaults.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        format: { type: "string", enum: FORMAT_BASIC, description: "Output format (default: json)" }
+      },
+      additionalProperties: false
+    },
+    buildArgs: (p) => ["vaults", `format=${p.format ?? "json"}`]
+  },
+  {
+    name: "obsidian_recents",
+    description: "List recently accessed files in the vault.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false
+    },
+    buildArgs: () => ["recents"]
+  },
+  {
+    name: "obsidian_version",
+    description: "Get the current Obsidian version.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false
+    },
+    buildArgs: () => ["version"]
+  },
+
+  // ── Escape hatch ─────────────────────────────────────────────────────────
+  {
+    name: "obsidian_cli",
+    description:
+      "Run any Obsidian CLI command directly. Use the specific tools above when possible. " +
+      "Useful for commands not covered by other tools such as plugins, themes, sync, publish, " +
+      "workspaces, bookmarks, history, and dev commands. " +
+      "Example args: ['plugin:enable', 'id=dataview'] or ['sync:status'] or ['workspace:load', 'name=Writing'].",
+    inputSchema: {
+      type: "object",
+      properties: {
+        args: {
+          type: "array",
+          items: { type: "string" },
+          description: "CLI tokens after the executable name, e.g. ['search:context', 'query=meeting', 'context=3']"
+        },
+        timeoutMs: {
+          type: "integer",
+          minimum: 1000,
+          maximum: 120000,
+          description: "Execution timeout in milliseconds (default: 30000)"
+        }
+      },
+      required: ["args"],
+      additionalProperties: false
+    },
+    buildArgs: (p) => {
+      if (!Array.isArray(p.args) || p.args.length === 0) {
+        throw new Error("args must be a non-empty array of strings");
+      }
+      if (p.args.some((a) => typeof a !== "string")) {
+        throw new Error("Every element of args must be a string");
+      }
+      return p.args;
+    }
+  }
+];
+
+// Build a lookup map for O(1) dispatch
+const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
+
+// ---------------------------------------------------------------------------
+// Transport helpers
+// ---------------------------------------------------------------------------
 
 function writeRawMessage(payload) {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
@@ -122,7 +724,7 @@ function extractRawJson(buffer) {
       depth -= 1;
       if (depth === 0) {
         return {
-          body: buffer.slice(start, index + 1).toString("utf8"),
+          body: buffer.subarray(start, index + 1).toString("utf8"),
           consumedBytes: index + 1
         };
       }
@@ -144,7 +746,7 @@ function maybeProcessInput() {
   while (true) {
     const boundary = findHeaderBoundary(inputBuffer);
     if (boundary) {
-      const headerText = inputBuffer.slice(0, boundary.index).toString("utf8");
+      const headerText = inputBuffer.subarray(0, boundary.index).toString("utf8");
       const contentLength = parseContentLength(headerText);
       if (contentLength === null) {
         inputBuffer = Buffer.alloc(0);
@@ -155,8 +757,8 @@ function maybeProcessInput() {
       const bodyEnd = bodyStart + contentLength;
       if (inputBuffer.length < bodyEnd) return;
 
-      const body = inputBuffer.slice(bodyStart, bodyEnd).toString("utf8");
-      inputBuffer = inputBuffer.slice(bodyEnd);
+      const body = inputBuffer.subarray(bodyStart, bodyEnd).toString("utf8");
+      inputBuffer = inputBuffer.subarray(bodyEnd);
       inputTransport ??= "framed";
 
       let message;
@@ -180,7 +782,7 @@ function maybeProcessInput() {
     const rawMessage = extractRawJson(inputBuffer);
     if (!rawMessage) return;
 
-    inputBuffer = inputBuffer.slice(rawMessage.consumedBytes);
+    inputBuffer = inputBuffer.subarray(rawMessage.consumedBytes);
     inputTransport ??= "raw";
 
     let message;
@@ -200,10 +802,14 @@ function maybeProcessInput() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// CLI execution helpers
+// ---------------------------------------------------------------------------
+
 function trimOutput(text) {
   const out = Buffer.from(text, "utf8");
   if (out.length <= MAX_OUTPUT_BYTES) return text;
-  const trimmed = out.slice(0, MAX_OUTPUT_BYTES).toString("utf8");
+  const trimmed = out.subarray(0, MAX_OUTPUT_BYTES).toString("utf8");
   return `${trimmed}\n\n[output truncated at ${MAX_OUTPUT_BYTES} bytes]`;
 }
 
@@ -315,31 +921,30 @@ async function ensureObsidianReady(readyTimeoutMs) {
   throw new Error(`Obsidian did not become ready within ${readyTimeoutMs}ms.`);
 }
 
-async function runObsidianCli(args, timeoutMs, options = {}) {
-  if (options.ensureReady) {
-    await ensureObsidianReady(options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS);
-  }
-
-  return runObsidianCliRaw(args, timeoutMs);
-}
-
-function parseToolArgs(rawArgs) {
-  if (!Array.isArray(rawArgs)) {
-    throw new Error("arguments.args must be an array of strings");
-  }
-  const parsed = rawArgs.map((arg) => {
-    if (typeof arg !== "string") {
-      throw new Error("Each args entry must be a string");
+function stripVaultArgs(args) {
+  const cleaned = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const token = args[index];
+    if (token === "--vault") {
+      index += 1;
+      continue;
     }
-    return arg;
-  });
-
-  if (parsed.length === 0) {
-    throw new Error("arguments.args must include at least one Obsidian command token");
+    if (token.startsWith("--vault=") || token.startsWith("vault=")) {
+      continue;
+    }
+    cleaned.push(token);
   }
-
-  return parsed;
+  return cleaned;
 }
+
+function applyFixedVaultArgs(args) {
+  if (!FIXED_VAULT_PATH) return args;
+  return [`vault=${FIXED_VAULT_PATH}`, ...stripVaultArgs(args)];
+}
+
+// ---------------------------------------------------------------------------
+// Tool dispatch
+// ---------------------------------------------------------------------------
 
 async function handleToolCall(id, params) {
   if (!params || typeof params !== "object") {
@@ -347,23 +952,30 @@ async function handleToolCall(id, params) {
     return;
   }
 
-  if (params.name !== "obsidian_cli") {
+  const tool = TOOL_MAP.get(params.name);
+  if (!tool) {
     sendError(id, -32602, `Unknown tool: ${params.name}`);
     return;
   }
 
-  const args = parseToolArgs(params.arguments?.args || []);
-  const timeoutMs = Number.isInteger(params.arguments?.timeoutMs)
-    ? Math.max(1000, Math.min(params.arguments.timeoutMs, 120000))
+  const p = params.arguments ?? {};
+
+  let cliArgs;
+  try {
+    cliArgs = applyFixedVaultArgs(tool.buildArgs(p));
+  } catch (err) {
+    sendError(id, -32602, err instanceof Error ? err.message : String(err));
+    return;
+  }
+
+  // Allow per-call timeout override only on the generic escape-hatch tool
+  const timeoutMs = (params.name === "obsidian_cli" && Number.isInteger(p.timeoutMs))
+    ? Math.max(1000, Math.min(p.timeoutMs, 120000))
     : DEFAULT_TIMEOUT_MS;
-  const ensureReady = params.arguments?.ensureReady !== false;
-  const readyTimeoutMs = Number.isInteger(params.arguments?.readyTimeoutMs)
-    ? Math.max(1000, Math.min(params.arguments.readyTimeoutMs, 120000))
-    : DEFAULT_READY_TIMEOUT_MS;
 
   try {
-    const result = await runObsidianCli(args, timeoutMs, { ensureReady, readyTimeoutMs });
-    const mergedOutput = trimOutput(`${result.stdout}${result.stderr}`);
+    await ensureObsidianReady(DEFAULT_READY_TIMEOUT_MS);
+    const result = await runObsidianCliRaw(cliArgs, timeoutMs);
     const isError = result.timedOut || result.code !== 0;
 
     sendResponse(id, {
@@ -372,12 +984,10 @@ async function handleToolCall(id, params) {
           type: "text",
           text: JSON.stringify(
             {
-              command: result.command,
-              args: result.args,
               exitCode: result.code,
-              signal: result.signal,
               timedOut: result.timedOut,
-              output: mergedOutput
+              stdout: trimOutput(result.stdout),
+              stderr: result.stderr.trim() || undefined
             },
             null,
             2
@@ -398,6 +1008,10 @@ async function handleToolCall(id, params) {
     });
   }
 }
+
+// ---------------------------------------------------------------------------
+// Message routing
+// ---------------------------------------------------------------------------
 
 async function handleMessage(message) {
   if (!message || typeof message !== "object") return;
@@ -430,15 +1044,8 @@ async function handleMessage(message) {
 
     sendResponse(id, {
       protocolVersion,
-      capabilities: {
-        tools: {
-          listChanged: false
-        }
-      },
-      serverInfo: {
-        name: SERVER_NAME,
-        version: SERVER_VERSION
-      }
+      capabilities: { tools: { listChanged: false } },
+      serverInfo: { name: SERVER_NAME, version: SERVER_VERSION }
     });
     return;
   }
@@ -446,40 +1053,7 @@ async function handleMessage(message) {
   if (method === "tools/list") {
     if (id === undefined) return;
     sendResponse(id, {
-      tools: [
-        {
-          name: "obsidian_cli",
-          description: "Run an Obsidian CLI command. Example args: ['daily:append', 'content=- [ ] Review notes']",
-          inputSchema: {
-            type: "object",
-            properties: {
-              args: {
-                type: "array",
-                items: { type: "string" },
-                description: "CLI tokens after the executable, e.g. ['search', 'query=project']"
-              },
-              timeoutMs: {
-                type: "integer",
-                minimum: 1000,
-                maximum: 120000,
-                description: "Execution timeout in milliseconds"
-              },
-              ensureReady: {
-                type: "boolean",
-                description: "If true (default), probe Obsidian readiness before running args"
-              },
-              readyTimeoutMs: {
-                type: "integer",
-                minimum: 1000,
-                maximum: 120000,
-                description: "Max time to wait for Obsidian to become ready"
-              }
-            },
-            required: ["args"],
-            additionalProperties: false
-          }
-        }
-      ]
+      tools: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))
     });
     return;
   }
@@ -494,6 +1068,10 @@ async function handleMessage(message) {
     sendError(id, -32601, `Method not found: ${method}`);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Stdin wiring
+// ---------------------------------------------------------------------------
 
 process.stdin.on("data", (chunk) => {
   inputBuffer = Buffer.concat([inputBuffer, chunk]);

@@ -1,0 +1,24 @@
+{
+  "name": "obsidian-mcp",
+  "version": "1.0.0",
+  "description": "",
+  "main": "obsidian-cli-mcp.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dinovomr/obsidian-mcp.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/dinovomr/obsidian-mcp/issues"
+  },
+  "homepage": "https://github.com/dinovomr/obsidian-mcp#readme",
+  "dependencies": {
+    "dotenv": "^17.3.1"
+  }
+}
