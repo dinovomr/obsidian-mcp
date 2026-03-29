@@ -3,18 +3,41 @@ require("dotenv").config({ quiet: true });
 const { spawn } = require("child_process");
 
 const SERVER_NAME = "obsidian-cli-mcp";
-const SERVER_VERSION = "0.2.0";
+const SERVER_VERSION = "0.3.0";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26"];
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30000;
 const DEFAULT_READY_TIMEOUT_MS = 45000;
 const READY_POLL_INTERVAL_MS = 1500;
+const MAX_CONCURRENT_CALLS = 4;
 const DEFAULT_VAULT_PATH = "";
 const FIXED_VAULT_PATH = (process.env.OBSIDIAN_VAULT_PATH || DEFAULT_VAULT_PATH).trim();
 
 let inputBuffer = Buffer.alloc(0);
 let resolvedCliCommand = null;
 let inputTransport = null;
+let activeCalls = 0;
+const callQueue = [];
+
+function acquireSemaphore() {
+  return new Promise((resolve) => {
+    if (activeCalls < MAX_CONCURRENT_CALLS) {
+      activeCalls += 1;
+      resolve();
+    } else {
+      callQueue.push(resolve);
+    }
+  });
+}
+
+function releaseSemaphore() {
+  const next = callQueue.shift();
+  if (next) {
+    next();
+  } else {
+    activeCalls -= 1;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Tool registry — one entry per named MCP tool.
@@ -31,8 +54,11 @@ let inputTransport = null;
 //   path=<path>  — exact path from vault root, e.g. "Folder/Note.md"
 // ---------------------------------------------------------------------------
 
-const FORMAT_ENUM = ["json", "tsv", "csv", "paths", "count"];
 const FORMAT_BASIC = ["json", "tsv", "csv"];
+const SEARCH_FORMATS = ["text", "json"];
+const OUTLINE_FORMATS = ["tree", "md", "json"];
+const PANE_TYPES = ["tab", "split", "window"];
+const PROPERTY_TYPES = ["text", "list", "number", "checkbox", "date", "datetime"];
 
 const TOOLS = [
   // ── Files & Folders ────────────────────────────────────────────────────
@@ -43,14 +69,16 @@ const TOOLS = [
       type: "object",
       properties: {
         folder: { type: "string", description: "Folder path relative to vault root (omit for all files)" },
-        format: { type: "string", enum: FORMAT_ENUM, description: "Output format (default: json)" }
+        ext: { type: "string", description: "Filter by extension" },
+        total: { type: "boolean", description: "Return file count" }
       },
       additionalProperties: false
     },
     buildArgs: (p) => [
       "files",
       ...(p.folder ? [`folder=${p.folder}`] : []),
-      `format=${p.format ?? "json"}`
+      ...(p.ext ? [`ext=${p.ext}`] : []),
+      ...(p.total ? ["total"] : [])
     ]
   },
   {
@@ -59,11 +87,16 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        format: { type: "string", enum: FORMAT_ENUM, description: "Output format (default: json)" }
+        folder: { type: "string", description: "Filter by parent folder" },
+        total: { type: "boolean", description: "Return folder count" }
       },
       additionalProperties: false
     },
-    buildArgs: (p) => ["folders", `format=${p.format ?? "json"}`]
+    buildArgs: (p) => [
+      "folders",
+      ...(p.folder ? [`folder=${p.folder}`] : []),
+      ...(p.total ? ["total"] : [])
+    ]
   },
   {
     name: "obsidian_note_read",
@@ -76,10 +109,7 @@ const TOOLS = [
       },
       additionalProperties: false
     },
-    buildArgs: (p) => {
-      if (!p.file && !p.path) throw new Error("Either 'file' or 'path' is required");
-      return ["read", p.path ? `path=${p.path}` : `file=${p.file}`];
-    }
+    buildArgs: (p) => ["read", ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : [])]
   },
   {
     name: "obsidian_note_create",
@@ -87,22 +117,24 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Note title / filename (without .md)" },
+        name: { type: "string", description: "Note title / filename" },
+        path: { type: "string", description: "Exact file path from vault root, e.g. 'Projects/MyNote.md'" },
         content: { type: "string", description: "Initial markdown content" },
-        folder: { type: "string", description: "Folder path to create the note in" },
         template: { type: "string", description: "Template name to apply" },
-        overwrite: { type: "boolean", description: "Overwrite if the note already exists (default: false)" }
+        overwrite: { type: "boolean", description: "Overwrite if the note already exists" },
+        open: { type: "boolean", description: "Open the file after creating" },
+        newtab: { type: "boolean", description: "Open the file in a new tab" }
       },
-      required: ["name"],
       additionalProperties: false
     },
     buildArgs: (p) => [
       "create",
-      `name=${p.name}`,
+      ...(p.path ? [`path=${p.path}`] : p.name ? [`name=${p.name}`] : []),
       ...(p.content !== undefined ? [`content=${p.content}`] : []),
-      ...(p.folder ? [`folder=${p.folder}`] : []),
       ...(p.template ? [`template=${p.template}`] : []),
-      ...(p.overwrite ? ["overwrite"] : [])
+      ...(p.overwrite ? ["overwrite"] : []),
+      ...(p.open ? ["open"] : []),
+      ...(p.newtab ? ["newtab"] : [])
     ]
   },
   {
@@ -153,7 +185,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        destination: { type: "string", description: "Destination folder path (required)" },
+        destination: { type: "string", description: "Destination vault-relative path, e.g. 'Archive/MyNote.md' or just 'Archive/' to move into a folder (required)" },
         file: { type: "string", description: "Note name to move" },
         path: { type: "string", description: "Exact path of the note to move" }
       },
@@ -163,7 +195,7 @@ const TOOLS = [
     buildArgs: (p) => [
       "move",
       ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
-      `destination=${p.destination}`
+      `to=${p.destination}`
     ]
   },
   {
@@ -172,17 +204,17 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        newname: { type: "string", description: "New note name (without .md)" },
+        name: { type: "string", description: "New note name" },
         file: { type: "string", description: "Current note name" },
         path: { type: "string", description: "Exact path of the note to rename" }
       },
-      required: ["newname"],
+      required: ["name"],
       additionalProperties: false
     },
     buildArgs: (p) => [
       "rename",
       ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
-      `newname=${p.newname}`
+      `name=${p.name}`
     ]
   },
   {
@@ -212,8 +244,11 @@ const TOOLS = [
       type: "object",
       properties: {
         query: { type: "string", description: "Search query. Examples: 'meeting notes', '[tag:project]', '[status:active]'" },
-        format: { type: "string", enum: ["json", "tsv", "csv", "paths"], description: "Output format (default: json)" },
-        limit: { type: "integer", minimum: 1, maximum: 500, description: "Maximum number of results (default: 50)" }
+        path: { type: "string", description: "Limit to a folder path from the vault root" },
+        limit: { type: "integer", minimum: 1, maximum: 500, description: "Maximum number of matching files" },
+        total: { type: "boolean", description: "Return match count" },
+        case: { type: "boolean", description: "Use case-sensitive matching" },
+        format: { type: "string", enum: SEARCH_FORMATS, description: "Output format" }
       },
       required: ["query"],
       additionalProperties: false
@@ -221,8 +256,11 @@ const TOOLS = [
     buildArgs: (p) => [
       "search",
       `query=${p.query}`,
-      `format=${p.format ?? "json"}`,
-      ...(p.limit !== undefined ? [`limit=${p.limit}`] : [])
+      ...(p.path ? [`path=${p.path}`] : []),
+      ...(p.limit !== undefined ? [`limit=${p.limit}`] : []),
+      ...(p.total ? ["total"] : []),
+      ...(p.case ? ["case"] : []),
+      ...(p.format ? [`format=${p.format}`] : [])
     ]
   },
   {
@@ -232,7 +270,10 @@ const TOOLS = [
       type: "object",
       properties: {
         query: { type: "string", description: "Search query" },
-        context: { type: "integer", minimum: 0, maximum: 20, description: "Lines of context around each match (default: 2)" }
+        path: { type: "string", description: "Limit to a folder path from the vault root" },
+        limit: { type: "integer", minimum: 1, maximum: 500, description: "Maximum number of matching files" },
+        case: { type: "boolean", description: "Use case-sensitive matching" },
+        format: { type: "string", enum: SEARCH_FORMATS, description: "Output format" }
       },
       required: ["query"],
       additionalProperties: false
@@ -240,7 +281,10 @@ const TOOLS = [
     buildArgs: (p) => [
       "search:context",
       `query=${p.query}`,
-      ...(p.context !== undefined ? [`context=${p.context}`] : [])
+      ...(p.path ? [`path=${p.path}`] : []),
+      ...(p.limit !== undefined ? [`limit=${p.limit}`] : []),
+      ...(p.case ? ["case"] : []),
+      ...(p.format ? [`format=${p.format}`] : [])
     ]
   },
 
@@ -272,7 +316,9 @@ const TOOLS = [
       type: "object",
       properties: {
         content: { type: "string", description: "Markdown content to append. Use \\n for newlines." },
-        inline: { type: "boolean", description: "Omit trailing newline after appended content" }
+        paneType: { type: "string", enum: PANE_TYPES, description: "Pane type to open in" },
+        inline: { type: "boolean", description: "Omit trailing newline after appended content" },
+        open: { type: "boolean", description: "Open the daily note after appending" }
       },
       required: ["content"],
       additionalProperties: false
@@ -280,7 +326,9 @@ const TOOLS = [
     buildArgs: (p) => [
       "daily:append",
       `content=${p.content}`,
-      ...(p.inline ? ["inline"] : [])
+      ...(p.paneType ? [`paneType=${p.paneType}`] : []),
+      ...(p.inline ? ["inline"] : []),
+      ...(p.open ? ["open"] : [])
     ]
   },
   {
@@ -290,7 +338,9 @@ const TOOLS = [
       type: "object",
       properties: {
         content: { type: "string", description: "Markdown content to prepend. Use \\n for newlines." },
-        inline: { type: "boolean", description: "Omit trailing newline after prepended content" }
+        paneType: { type: "string", enum: PANE_TYPES, description: "Pane type to open in" },
+        inline: { type: "boolean", description: "Omit trailing newline after prepended content" },
+        open: { type: "boolean", description: "Open the daily note after prepending" }
       },
       required: ["content"],
       additionalProperties: false
@@ -298,26 +348,37 @@ const TOOLS = [
     buildArgs: (p) => [
       "daily:prepend",
       `content=${p.content}`,
-      ...(p.inline ? ["inline"] : [])
+      ...(p.paneType ? [`paneType=${p.paneType}`] : []),
+      ...(p.inline ? ["inline"] : []),
+      ...(p.open ? ["open"] : [])
     ]
   },
 
   // ── Tags & Links ─────────────────────────────────────────────────────────
   {
     name: "obsidian_tags_list",
-    description: "List all tags used in the vault, optionally with usage counts.",
+    description: "List tags in the vault or for a specific file.",
     inputSchema: {
       type: "object",
       properties: {
+        file: { type: "string", description: "File name" },
+        path: { type: "string", description: "File path" },
         counts: { type: "boolean", description: "Include the number of notes each tag appears in" },
-        format: { type: "string", enum: FORMAT_BASIC, description: "Output format (default: json)" }
+        sort: { type: "string", enum: ["count"], description: "Sort by count" },
+        total: { type: "boolean", description: "Return tag count" },
+        active: { type: "boolean", description: "Show tags for the active file" },
+        format: { type: "string", enum: FORMAT_BASIC, description: "Output format" }
       },
       additionalProperties: false
     },
     buildArgs: (p) => [
       "tags",
-      `format=${p.format ?? "json"}`,
-      ...(p.counts ? ["counts"] : [])
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
+      ...(p.total ? ["total"] : []),
+      ...(p.counts ? ["counts"] : []),
+      ...(p.sort ? [`sort=${p.sort}`] : []),
+      ...(p.active ? ["active"] : []),
+      ...(p.format ? [`format=${p.format}`] : [])
     ]
   },
   {
@@ -328,14 +389,14 @@ const TOOLS = [
       properties: {
         file: { type: "string", description: "Note name" },
         path: { type: "string", description: "Exact path from vault root" },
-        format: { type: "string", enum: ["json", "tsv", "csv", "paths"], description: "Output format (default: json)" }
+        total: { type: "boolean", description: "Return link count" }
       },
       additionalProperties: false
     },
     buildArgs: (p) => [
       "links",
       ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
-      `format=${p.format ?? "json"}`
+      ...(p.total ? ["total"] : [])
     ]
   },
   {
@@ -346,27 +407,32 @@ const TOOLS = [
       properties: {
         file: { type: "string", description: "Note name" },
         path: { type: "string", description: "Exact path from vault root" },
-        format: { type: "string", enum: ["json", "tsv", "csv", "paths"], description: "Output format (default: json)" }
+        counts: { type: "boolean", description: "Include link counts" },
+        total: { type: "boolean", description: "Return backlink count" },
+        format: { type: "string", enum: FORMAT_BASIC, description: "Output format" }
       },
       additionalProperties: false
     },
     buildArgs: (p) => [
       "backlinks",
       ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
-      `format=${p.format ?? "json"}`
+      ...(p.counts ? ["counts"] : []),
+      ...(p.total ? ["total"] : []),
+      ...(p.format ? [`format=${p.format}`] : [])
     ]
   },
   {
     name: "obsidian_orphans",
-    description: "List notes that have no backlinks (isolated / orphaned notes).",
+    description: "List files with no incoming links.",
     inputSchema: {
       type: "object",
       properties: {
-        format: { type: "string", enum: FORMAT_ENUM, description: "Output format (default: json)" }
+        total: { type: "boolean", description: "Return orphan count" },
+        all: { type: "boolean", description: "Include non-markdown files" }
       },
       additionalProperties: false
     },
-    buildArgs: (p) => ["orphans", `format=${p.format ?? "json"}`]
+    buildArgs: (p) => ["orphans", ...(p.total ? ["total"] : []), ...(p.all ? ["all"] : [])]
   },
   {
     name: "obsidian_unresolved_links",
@@ -374,30 +440,49 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        format: { type: "string", enum: FORMAT_ENUM, description: "Output format (default: json)" }
+        total: { type: "boolean", description: "Return unresolved link count" },
+        counts: { type: "boolean", description: "Include link counts" },
+        verbose: { type: "boolean", description: "Include source files" },
+        format: { type: "string", enum: FORMAT_BASIC, description: "Output format" }
       },
       additionalProperties: false
     },
-    buildArgs: (p) => ["unresolved", `format=${p.format ?? "json"}`]
+    buildArgs: (p) => [
+      "unresolved",
+      ...(p.total ? ["total"] : []),
+      ...(p.counts ? ["counts"] : []),
+      ...(p.verbose ? ["verbose"] : []),
+      ...(p.format ? [`format=${p.format}`] : [])
+    ]
   },
 
   // ── Properties ───────────────────────────────────────────────────────────
   {
     name: "obsidian_properties",
-    description: "Get all frontmatter properties of a note.",
+    description: "List properties in the vault or for a specific file.",
     inputSchema: {
       type: "object",
       properties: {
         file: { type: "string", description: "Note name" },
         path: { type: "string", description: "Exact path from vault root" },
-        format: { type: "string", enum: ["json", "yaml"], description: "Output format (default: json)" }
+        name: { type: "string", description: "Get a specific property count" },
+        sort: { type: "string", enum: ["count"], description: "Sort by count" },
+        total: { type: "boolean", description: "Return property count" },
+        counts: { type: "boolean", description: "Include occurrence counts" },
+        active: { type: "boolean", description: "Show properties for the active file" },
+        format: { type: "string", enum: ["yaml", "json", "tsv"], description: "Output format" }
       },
       additionalProperties: false
     },
     buildArgs: (p) => [
       "properties",
       ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
-      `format=${p.format ?? "json"}`
+      ...(p.name ? [`name=${p.name}`] : []),
+      ...(p.total ? ["total"] : []),
+      ...(p.sort ? [`sort=${p.sort}`] : []),
+      ...(p.counts ? ["counts"] : []),
+      ...(p.active ? ["active"] : []),
+      ...(p.format ? [`format=${p.format}`] : [])
     ]
   },
   {
@@ -406,18 +491,20 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        property: { type: "string", description: "Property key name" },
+        name: { type: "string", description: "Property key name" },
         value: { type: "string", description: "Property value" },
+        type: { type: "string", enum: PROPERTY_TYPES, description: "Property type" },
         file: { type: "string", description: "Note name" },
         path: { type: "string", description: "Exact path from vault root" }
       },
-      required: ["property", "value"],
+      required: ["name", "value"],
       additionalProperties: false
     },
     buildArgs: (p) => [
       "property:set",
-      `property=${p.property}`,
+      `name=${p.name}`,
       `value=${p.value}`,
+      ...(p.type ? [`type=${p.type}`] : []),
       ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : [])
     ]
   },
@@ -427,16 +514,16 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        property: { type: "string", description: "Property key name to remove" },
+        name: { type: "string", description: "Property key name to remove" },
         file: { type: "string", description: "Note name" },
         path: { type: "string", description: "Exact path from vault root" }
       },
-      required: ["property"],
+      required: ["name"],
       additionalProperties: false
     },
     buildArgs: (p) => [
       "property:remove",
-      `property=${p.property}`,
+      `name=${p.name}`,
       ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : [])
     ]
   },
@@ -444,26 +531,34 @@ const TOOLS = [
   // ── Tasks ─────────────────────────────────────────────────────────────────
   {
     name: "obsidian_tasks",
-    description: "List tasks in the vault, or scoped to a file or folder. Filter by completion status.",
+    description: "List tasks in the vault or for a specific file.",
     inputSchema: {
       type: "object",
       properties: {
         file: { type: "string", description: "Scope to a specific note" },
         path: { type: "string", description: "Exact path from vault root" },
-        folder: { type: "string", description: "Scope to a folder" },
+        status: { type: "string", description: "Filter by status character" },
+        total: { type: "boolean", description: "Return task count" },
         done: { type: "boolean", description: "Show only completed tasks" },
-        pending: { type: "boolean", description: "Show only pending tasks" },
-        format: { type: "string", enum: FORMAT_BASIC, description: "Output format (default: json)" }
+        todo: { type: "boolean", description: "Show only incomplete tasks" },
+        verbose: { type: "boolean", description: "Group by file with line numbers" },
+        active: { type: "boolean", description: "Show tasks for the active file" },
+        daily: { type: "boolean", description: "Show tasks from today's daily note" },
+        format: { type: "string", enum: FORMAT_BASIC, description: "Output format" }
       },
       additionalProperties: false
     },
     buildArgs: (p) => [
       "tasks",
       ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
-      ...(p.folder ? [`folder=${p.folder}`] : []),
+      ...(p.status ? [`status=${p.status}`] : []),
+      ...(p.total ? ["total"] : []),
       ...(p.done ? ["done"] : []),
-      ...(p.pending ? ["pending"] : []),
-      `format=${p.format ?? "json"}`
+      ...(p.todo ? ["todo"] : []),
+      ...(p.verbose ? ["verbose"] : []),
+      ...(p.active ? ["active"] : []),
+      ...(p.daily ? ["daily"] : []),
+      ...(p.format ? [`format=${p.format}`] : [])
     ]
   },
 
@@ -476,14 +571,16 @@ const TOOLS = [
       properties: {
         file: { type: "string", description: "Note name" },
         path: { type: "string", description: "Exact path from vault root" },
-        format: { type: "string", enum: FORMAT_BASIC, description: "Output format (default: json)" }
+        format: { type: "string", enum: OUTLINE_FORMATS, description: "Output format" },
+        total: { type: "boolean", description: "Return heading count" }
       },
       additionalProperties: false
     },
     buildArgs: (p) => [
       "outline",
       ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
-      `format=${p.format ?? "json"}`
+      ...(p.format ? [`format=${p.format}`] : []),
+      ...(p.total ? ["total"] : [])
     ]
   },
   {
@@ -493,13 +590,17 @@ const TOOLS = [
       type: "object",
       properties: {
         file: { type: "string", description: "Note name (omit to count the whole vault)" },
-        path: { type: "string", description: "Exact path from vault root" }
+        path: { type: "string", description: "Exact path from vault root" },
+        words: { type: "boolean", description: "Return word count only" },
+        characters: { type: "boolean", description: "Return character count only" }
       },
       additionalProperties: false
     },
     buildArgs: (p) => [
       "wordcount",
-      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : [])
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
+      ...(p.words ? ["words"] : []),
+      ...(p.characters ? ["characters"] : [])
     ]
   },
 
@@ -510,54 +611,51 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        format: { type: "string", enum: FORMAT_BASIC, description: "Output format (default: json)" }
+        total: { type: "boolean", description: "Return template count" }
       },
       additionalProperties: false
     },
-    buildArgs: (p) => ["templates", `format=${p.format ?? "json"}`]
+    buildArgs: (p) => ["templates", ...(p.total ? ["total"] : [])]
   },
   {
     name: "obsidian_template_insert",
-    description: "Insert a template into a note.",
+    description: "Insert a template into the active file.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Template name" },
-        file: { type: "string", description: "Target note name" },
-        path: { type: "string", description: "Exact path of the target note" }
+        name: { type: "string", description: "Template name" }
       },
       required: ["name"],
       additionalProperties: false
     },
-    buildArgs: (p) => [
-      "template:insert",
-      `name=${p.name}`,
-      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : [])
-    ]
+    buildArgs: (p) => ["template:insert", `name=${p.name}`]
   },
 
   // ── Vault & Recents ──────────────────────────────────────────────────────
   {
     name: "obsidian_vaults_list",
-    description: "List all registered Obsidian vaults.",
+    description: "List known Obsidian vaults.",
     inputSchema: {
       type: "object",
       properties: {
-        format: { type: "string", enum: FORMAT_BASIC, description: "Output format (default: json)" }
+        total: { type: "boolean", description: "Return vault count" },
+        verbose: { type: "boolean", description: "Include vault paths" }
       },
       additionalProperties: false
     },
-    buildArgs: (p) => ["vaults", `format=${p.format ?? "json"}`]
+    buildArgs: (p) => ["vaults", ...(p.total ? ["total"] : []), ...(p.verbose ? ["verbose"] : [])]
   },
   {
     name: "obsidian_recents",
     description: "List recently accessed files in the vault.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        total: { type: "boolean", description: "Return recent file count" }
+      },
       additionalProperties: false
     },
-    buildArgs: () => ["recents"]
+    buildArgs: (p) => ["recents", ...(p.total ? ["total"] : [])]
   },
   {
     name: "obsidian_version",
@@ -749,8 +847,9 @@ function maybeProcessInput() {
       const headerText = inputBuffer.subarray(0, boundary.index).toString("utf8");
       const contentLength = parseContentLength(headerText);
       if (contentLength === null) {
-        inputBuffer = Buffer.alloc(0);
-        return;
+        // Skip past this malformed header and keep processing remaining data.
+        inputBuffer = inputBuffer.subarray(boundary.index + boundary.delimiterLength);
+        continue;
       }
 
       const bodyStart = boundary.index + boundary.delimiterLength;
@@ -973,6 +1072,7 @@ async function handleToolCall(id, params) {
     ? Math.max(1000, Math.min(p.timeoutMs, 120000))
     : DEFAULT_TIMEOUT_MS;
 
+  await acquireSemaphore();
   try {
     await ensureObsidianReady(DEFAULT_READY_TIMEOUT_MS);
     const result = await runObsidianCliRaw(cliArgs, timeoutMs);
@@ -1006,6 +1106,8 @@ async function handleToolCall(id, params) {
       ],
       isError: true
     });
+  } finally {
+    releaseSemaphore();
   }
 }
 
@@ -1022,7 +1124,7 @@ async function handleMessage(message) {
     return;
   }
 
-  if (method === "notifications/initialized") {
+  if (method === "notifications/initialized" || method === "notifications/cancelled") {
     return;
   }
 
