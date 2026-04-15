@@ -12,6 +12,7 @@ const READY_POLL_INTERVAL_MS = 1500;
 const MAX_CONCURRENT_CALLS = 4;
 const DEFAULT_VAULT_PATH = "";
 const FIXED_VAULT_PATH = (process.env.OBSIDIAN_VAULT_PATH || DEFAULT_VAULT_PATH).trim();
+const CLI_COMMAND_OVERRIDE = (process.env.OBSIDIAN_CLI_COMMAND || "").trim();
 
 let inputBuffer = Buffer.alloc(0);
 let resolvedCliCommand = null;
@@ -919,7 +920,8 @@ function sleep(ms) {
 function spawnOnce(command, args, timeoutMs) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
-      shell: false,
+      // Windows command shims are often .cmd/.bat wrappers and need a shell.
+      shell: process.platform === "win32",
       windowsHide: true
     });
 
@@ -929,7 +931,7 @@ function spawnOnce(command, args, timeoutMs) {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGTERM");
+      child.kill();
     }, timeoutMs);
 
     child.stdout.on("data", (data) => {
@@ -961,11 +963,21 @@ function spawnOnce(command, args, timeoutMs) {
 }
 
 function getCliCandidates() {
-  // On Windows, Obsidian.com is the official terminal redirector and is usually faster.
-  if (process.platform === "win32") {
-    return ["Obsidian.com", "obsidian"];
+  const candidates = [];
+
+  // Optional explicit override for environments where PATH lookup differs.
+  if (CLI_COMMAND_OVERRIDE) {
+    candidates.push(CLI_COMMAND_OVERRIDE);
   }
-  return ["obsidian"];
+
+  // Keep existing defaults, but broaden Windows fallbacks for common install shims.
+  if (process.platform === "win32") {
+    candidates.push("Obsidian.com", "obsidian", "obsidian.exe", "obsidian.cmd", "obsidian.com");
+  } else {
+    candidates.push("obsidian");
+  }
+
+  return [...new Set(candidates)];
 }
 
 async function runObsidianCliRaw(args, timeoutMs) {
@@ -991,7 +1003,7 @@ async function runObsidianCliRaw(args, timeoutMs) {
 
   throw new Error(
     `Obsidian CLI executable not found. Tried: ${getCliCandidates().join(", ")}. ` +
-    "Enable CLI in Obsidian Settings > General, then restart your terminal."
+    `Enable CLI in Obsidian Settings > General, then restart your terminal${CLI_COMMAND_OVERRIDE ? ` or update OBSIDIAN_CLI_COMMAND (currently: ${CLI_COMMAND_OVERRIDE})` : ""}.`
   );
 }
 

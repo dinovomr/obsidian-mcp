@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "",
   "main": "obsidian-cli-mcp.js",
+  "bin": {
+    "obsidian-mcp": "./obsidian-cli-mcp.js"
+  },
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1"
   },
