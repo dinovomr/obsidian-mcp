@@ -11,7 +11,7 @@ const DEFAULT_READY_TIMEOUT_MS = 45000;
 const READY_POLL_INTERVAL_MS = 1500;
 const MAX_CONCURRENT_CALLS = 4;
 const DEFAULT_VAULT_PATH = "";
-const FIXED_VAULT_PATH = (process.env.OBSIDIAN_VAULT_PATH || DEFAULT_VAULT_PATH).trim();
+const FIXED_VAULT_PATH = (process.env.OBSIDIAN_VAULT_PATH || process.env.OBSIDIAN_VAULT || DEFAULT_VAULT_PATH).trim();
 const CLI_COMMAND_OVERRIDE = (process.env.OBSIDIAN_CLI_COMMAND || "").trim();
 
 let inputBuffer = Buffer.alloc(0);
@@ -974,7 +974,15 @@ function getCliCandidates() {
   if (process.platform === "win32") {
     candidates.push("Obsidian.com", "obsidian", "obsidian.exe", "obsidian.cmd", "obsidian.com");
   } else {
-    candidates.push("obsidian");
+    candidates.push(
+      "obsidian",          // Primary (PATH)
+      "obsidian-cli",      // Community tool (PATH)
+      "/usr/local/bin/obsidian",
+      "/usr/local/bin/obsidian-cli",
+      "/opt/homebrew/bin/obsidian",
+      "/opt/homebrew/bin/obsidian-cli",
+      "/Applications/Obsidian.app/Contents/MacOS/Obsidian" // Official binary fallback
+    );
   }
 
   return [...new Set(candidates)];
