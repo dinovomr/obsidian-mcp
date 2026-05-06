@@ -4,7 +4,7 @@ const { spawn } = require("child_process");
 
 const SERVER_NAME = "obsidian-cli-mcp";
 const SERVER_VERSION = "0.3.0";
-const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26"];
+const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30000;
 const DEFAULT_READY_TIMEOUT_MS = 45000;
