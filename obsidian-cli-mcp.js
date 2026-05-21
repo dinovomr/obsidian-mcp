@@ -972,7 +972,9 @@ function getCliCandidates() {
 
   // Keep existing defaults, but broaden Windows fallbacks for common install shims.
   if (process.platform === "win32") {
-    candidates.push("Obsidian.com", "obsidian", "obsidian.exe", "obsidian.cmd", "obsidian.com");
+    // Prefer explicit CLI shims first. "Obsidian.com" can resolve to the app launcher,
+    // which may return success without CLI-style output for commands like "files".
+    candidates.push("obsidian", "obsidian.cmd", "obsidian.exe", "obsidian.com", "Obsidian.com");
   } else {
     candidates.push(
       "obsidian",          // Primary (PATH)
