@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 require("dotenv").config({ quiet: true });
+const path = require("path");
+const fs = require("fs");
 const { spawn } = require("child_process");
 
 const SERVER_NAME = "obsidian-cli-mcp";
@@ -16,6 +18,7 @@ const CLI_COMMAND_OVERRIDE = (process.env.OBSIDIAN_CLI_COMMAND || "").trim();
 
 let inputBuffer = Buffer.alloc(0);
 let resolvedCliCommand = null;
+let resolvedRgCommand = null;
 let inputTransport = null;
 let activeCalls = 0;
 const callQueue = [];
@@ -619,6 +622,26 @@ const TOOLS = [
     buildArgs: (p) => ["templates", ...(p.total ? ["total"] : [])]
   },
   {
+    name: "obsidian_search_and_replace",
+    description: "Search and replace text in a note using ripgrep. Targets the active note if neither 'file' nor 'path' is specified.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        search: { type: "string", description: "Text pattern to search for" },
+        replace: { type: "string", description: "Replacement text" },
+        file: { type: "string", description: "Note name (wikilink resolution)" },
+        path: { type: "string", description: "Exact path from vault root, e.g. 'Projects/MyNote.md'" },
+        regex: { type: "boolean", description: "Whether to treat the search pattern as a regular expression (default: false)" },
+        caseSensitive: { type: "boolean", description: "Whether search is case-sensitive (default: false)" }
+      },
+      required: ["search", "replace"],
+      additionalProperties: false
+    },
+    buildArgs: () => {
+      throw new Error("obsidian_search_and_replace is handled internally.");
+    }
+  },
+  {
     name: "obsidian_template_insert",
     description: "Insert a template into the active file.",
     inputSchema: {
@@ -1042,6 +1065,168 @@ async function ensureObsidianReady(readyTimeoutMs) {
   throw new Error(`Obsidian did not become ready within ${readyTimeoutMs}ms.`);
 }
 
+function getRgCandidates() {
+  const candidates = [];
+  if (process.platform === "win32") {
+    candidates.push("rg", "rg.exe");
+  } else {
+    candidates.push(
+      "rg",
+      "/opt/homebrew/bin/rg",
+      "/usr/local/bin/rg",
+      "/usr/bin/rg"
+    );
+  }
+  return [...new Set(candidates)];
+}
+
+async function runRgRaw(args, timeoutMs) {
+  const candidates = resolvedRgCommand ? [resolvedRgCommand] : getRgCandidates();
+  for (const command of candidates) {
+    try {
+      const result = await spawnOnce(command, args, timeoutMs);
+      resolvedRgCommand = command;
+      return result;
+    } catch (error) {
+      if (error && error.code === "ENOENT") {
+        if (resolvedRgCommand === command) {
+          resolvedRgCommand = null;
+        }
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new Error(`ripgrep (rg) executable not found. Tried: ${getRgCandidates().join(", ")}`);
+}
+
+async function resolveRelativePath(file, pathParam) {
+  if (pathParam) {
+    return pathParam;
+  }
+  
+  let evalCode;
+  if (file) {
+    const escapedFile = file.replace(/'/g, "\\'");
+    evalCode = `(() => { const f = app.metadataCache.getFirstLinkpathDest('${escapedFile}', ''); return f ? f.path : ''; })()`;
+  } else {
+    evalCode = `app.workspace.getActiveFile()?.path || ''`;
+  }
+  
+  const cliArgs = applyFixedVaultArgs(["eval", `code=${evalCode}`]);
+  const result = await runObsidianCliRaw(cliArgs, DEFAULT_TIMEOUT_MS);
+  if (result.code !== 0 || result.timedOut) {
+    throw new Error(`Failed to resolve file via Obsidian CLI: ${result.stderr}`);
+  }
+  
+  const match = result.stdout.match(/^=>\s*(.*)/m);
+  const resolvedPath = match ? match[1].trim() : "";
+  if (!resolvedPath) {
+    if (file) {
+      throw new Error(`File not found: ${file}`);
+    } else {
+      throw new Error("No active file found in Obsidian workspace.");
+    }
+  }
+  return resolvedPath;
+}
+
+async function handleSearchAndReplace(id, p) {
+  if (p.search === undefined || p.replace === undefined) {
+    sendError(id, -32602, "Missing required parameters: search and replace");
+    return;
+  }
+
+  await acquireSemaphore();
+  try {
+    await ensureObsidianReady(DEFAULT_READY_TIMEOUT_MS);
+
+    // 1. Resolve relative path
+    const relativePath = await resolveRelativePath(p.file, p.path);
+
+    // 2. Get vault path
+    const vaultResult = await runObsidianCliRaw(applyFixedVaultArgs(["vault", "info=path"]), DEFAULT_TIMEOUT_MS);
+    if (vaultResult.code !== 0 || vaultResult.timedOut) {
+      throw new Error(`Failed to get vault path: ${vaultResult.stderr}`);
+    }
+    const vaultPath = vaultResult.stdout.trim();
+    if (!vaultPath) {
+      throw new Error("Vault path is empty or could not be determined.");
+    }
+
+    // 3. Construct absolute path
+    const absoluteFilePath = path.join(vaultPath, relativePath);
+
+    // 4. Run ripgrep to perform search and replace
+    const rgArgs = [
+      "--replace",
+      p.replace,
+      "--passthru",
+      "-N",
+      "--no-line-number"
+    ];
+    if (!p.regex) {
+      rgArgs.push("-F");
+    }
+    if (p.caseSensitive) {
+      rgArgs.push("-s");
+    } else {
+      rgArgs.push("-i");
+    }
+    rgArgs.push("--");
+    rgArgs.push(p.search);
+    rgArgs.push(absoluteFilePath);
+
+    const rgResult = await runRgRaw(rgArgs, DEFAULT_TIMEOUT_MS);
+    if (rgResult.code === 0) {
+      await fs.promises.writeFile(absoluteFilePath, rgResult.stdout, "utf8");
+      sendResponse(id, {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              success: true,
+              message: `Successfully replaced occurrences in '${relativePath}'.`,
+              replaced: true,
+              exitCode: rgResult.code
+            }, null, 2)
+          }
+        ],
+        isError: false
+      });
+    } else if (rgResult.code === 1) {
+      sendResponse(id, {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              success: true,
+              message: `No occurrences of '${p.search}' found in '${relativePath}'. No changes made.`,
+              replaced: false,
+              exitCode: rgResult.code
+            }, null, 2)
+          }
+        ],
+        isError: false
+      });
+    } else {
+      throw new Error(`ripgrep failed with exit code ${rgResult.code}: ${rgResult.stderr}`);
+    }
+  } catch (error) {
+    sendResponse(id, {
+      content: [
+        {
+          type: "text",
+          text: `Failed to perform search and replace: ${error instanceof Error ? error.message : String(error)}`
+        }
+      ],
+      isError: true
+    });
+  } finally {
+    releaseSemaphore();
+  }
+}
+
 function stripVaultArgs(args) {
   const cleaned = [];
   for (let index = 0; index < args.length; index += 1) {
@@ -1080,6 +1265,11 @@ async function handleToolCall(id, params) {
   }
 
   const p = params.arguments ?? {};
+
+  if (params.name === "obsidian_search_and_replace") {
+    await handleSearchAndReplace(id, p);
+    return;
+  }
 
   let cliArgs;
   try {
