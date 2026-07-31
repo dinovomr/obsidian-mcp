@@ -694,6 +694,21 @@ const TOOLS = [
 
   // ── Escape hatch ─────────────────────────────────────────────────────────
   {
+    name: "obsidian_delete_folder",
+    description: "Delete a folder and all of its contents from the vault using system commands.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Vault-relative path of the folder to delete, e.g., 'Archive/OldFolder'" }
+      },
+      required: ["path"],
+      additionalProperties: false
+    },
+    buildArgs: () => {
+      throw new Error("obsidian_delete_folder is handled internally.");
+    }
+  },
+  {
     name: "obsidian_cli",
     description:
       "Run any Obsidian CLI command directly. Use the specific tools above when possible. " +
@@ -1131,6 +1146,91 @@ async function resolveRelativePath(file, pathParam) {
   return resolvedPath;
 }
 
+async function getAbsoluteVaultPath() {
+  if (FIXED_VAULT_PATH && path.isAbsolute(FIXED_VAULT_PATH)) {
+    return FIXED_VAULT_PATH;
+  }
+  const vaultResult = await runObsidianCliRaw(applyFixedVaultArgs(["vault", "info=path"]), DEFAULT_TIMEOUT_MS);
+  if (vaultResult.code !== 0 || vaultResult.timedOut) {
+    throw new Error(`Failed to get vault path: ${vaultResult.stderr}`);
+  }
+  const vaultPath = vaultResult.stdout.trim();
+  if (!vaultPath) {
+    throw new Error("Vault path is empty or could not be determined.");
+  }
+  return vaultPath;
+}
+
+async function handleDeleteFolder(id, p) {
+  if (!p.path) {
+    sendError(id, -32602, "Missing required parameter: path");
+    return;
+  }
+
+  await acquireSemaphore();
+  try {
+    const vaultPath = await getAbsoluteVaultPath();
+    const absoluteFolderPath = path.join(vaultPath, p.path);
+    const resolvedPath = path.resolve(absoluteFolderPath);
+    const resolvedVaultPath = path.resolve(vaultPath);
+
+    if (!resolvedPath.startsWith(resolvedVaultPath) || resolvedPath === resolvedVaultPath) {
+      throw new Error("Target folder must be inside the Obsidian vault and cannot be the vault root itself.");
+    }
+
+    let stats;
+    try {
+      stats = await fs.promises.stat(resolvedPath);
+    } catch (err) {
+      if (err.code === "ENOENT") {
+        throw new Error(`Folder does not exist: ${p.path}`);
+      }
+      throw err;
+    }
+
+    if (!stats.isDirectory()) {
+      throw new Error(`Target path is not a directory: ${p.path}`);
+    }
+
+    let result;
+    if (process.platform === "win32") {
+      result = await spawnOnce("cmd.exe", ["/c", `rmdir /s /q "${resolvedPath}"`], DEFAULT_TIMEOUT_MS);
+    } else {
+      result = await spawnOnce("rm", ["-rf", resolvedPath], DEFAULT_TIMEOUT_MS);
+    }
+
+    if (result.code !== 0 || result.timedOut) {
+      throw new Error(`Failed to delete folder: ${result.stderr.trim() || 'Timeout'}`);
+    }
+
+    sendResponse(id, {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            success: true,
+            message: `Successfully deleted folder '${p.path}' and all of its contents.`,
+            exitCode: result.code
+          }, null, 2)
+        }
+      ],
+      isError: false
+    });
+  } catch (error) {
+    sendResponse(id, {
+      content: [
+        {
+          type: "text",
+          text: `Failed to delete folder: ${error instanceof Error ? error.message : String(error)}`
+        }
+      ],
+      isError: true
+    });
+  } finally {
+    releaseSemaphore();
+  }
+}
+
 async function handleSearchAndReplace(id, p) {
   if (p.search === undefined || p.replace === undefined) {
     sendError(id, -32602, "Missing required parameters: search and replace");
@@ -1145,14 +1245,7 @@ async function handleSearchAndReplace(id, p) {
     const relativePath = await resolveRelativePath(p.file, p.path);
 
     // 2. Get vault path
-    const vaultResult = await runObsidianCliRaw(applyFixedVaultArgs(["vault", "info=path"]), DEFAULT_TIMEOUT_MS);
-    if (vaultResult.code !== 0 || vaultResult.timedOut) {
-      throw new Error(`Failed to get vault path: ${vaultResult.stderr}`);
-    }
-    const vaultPath = vaultResult.stdout.trim();
-    if (!vaultPath) {
-      throw new Error("Vault path is empty or could not be determined.");
-    }
+    const vaultPath = await getAbsoluteVaultPath();
 
     // 3. Construct absolute path
     const absoluteFilePath = path.join(vaultPath, relativePath);
@@ -1265,6 +1358,11 @@ async function handleToolCall(id, params) {
   }
 
   const p = params.arguments ?? {};
+
+  if (params.name === "obsidian_delete_folder") {
+    await handleDeleteFolder(id, p);
+    return;
+  }
 
   if (params.name === "obsidian_search_and_replace") {
     await handleSearchAndReplace(id, p);
