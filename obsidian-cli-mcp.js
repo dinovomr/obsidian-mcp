@@ -1161,9 +1161,18 @@ async function getAbsoluteVaultPath() {
   return vaultPath;
 }
 
-async function handleDeleteFolder(id, p) {
+const stdioSession = {
+  sendResponse(id, result) {
+    sendResponse(id, result);
+  },
+  sendError(id, code, message, data) {
+    sendError(id, code, message, data);
+  }
+};
+
+async function handleDeleteFolder(id, p, session) {
   if (!p.path) {
-    sendError(id, -32602, "Missing required parameter: path");
+    session.sendError(id, -32602, "Missing required parameter: path");
     return;
   }
 
@@ -1203,7 +1212,7 @@ async function handleDeleteFolder(id, p) {
       throw new Error(`Failed to delete folder: ${result.stderr.trim() || 'Timeout'}`);
     }
 
-    sendResponse(id, {
+    session.sendResponse(id, {
       content: [
         {
           type: "text",
@@ -1217,7 +1226,7 @@ async function handleDeleteFolder(id, p) {
       isError: false
     });
   } catch (error) {
-    sendResponse(id, {
+    session.sendResponse(id, {
       content: [
         {
           type: "text",
@@ -1231,9 +1240,9 @@ async function handleDeleteFolder(id, p) {
   }
 }
 
-async function handleSearchAndReplace(id, p) {
+async function handleSearchAndReplace(id, p, session) {
   if (p.search === undefined || p.replace === undefined) {
-    sendError(id, -32602, "Missing required parameters: search and replace");
+    session.sendError(id, -32602, "Missing required parameters: search and replace");
     return;
   }
 
@@ -1273,7 +1282,7 @@ async function handleSearchAndReplace(id, p) {
     const rgResult = await runRgRaw(rgArgs, DEFAULT_TIMEOUT_MS);
     if (rgResult.code === 0) {
       await fs.promises.writeFile(absoluteFilePath, rgResult.stdout, "utf8");
-      sendResponse(id, {
+      session.sendResponse(id, {
         content: [
           {
             type: "text",
@@ -1288,7 +1297,7 @@ async function handleSearchAndReplace(id, p) {
         isError: false
       });
     } else if (rgResult.code === 1) {
-      sendResponse(id, {
+      session.sendResponse(id, {
         content: [
           {
             type: "text",
@@ -1306,7 +1315,7 @@ async function handleSearchAndReplace(id, p) {
       throw new Error(`ripgrep failed with exit code ${rgResult.code}: ${rgResult.stderr}`);
     }
   } catch (error) {
-    sendResponse(id, {
+    session.sendResponse(id, {
       content: [
         {
           type: "text",
@@ -1345,27 +1354,27 @@ function applyFixedVaultArgs(args) {
 // Tool dispatch
 // ---------------------------------------------------------------------------
 
-async function handleToolCall(id, params) {
+async function handleToolCall(id, params, session) {
   if (!params || typeof params !== "object") {
-    sendError(id, -32602, "Invalid params");
+    session.sendError(id, -32602, "Invalid params");
     return;
   }
 
   const tool = TOOL_MAP.get(params.name);
   if (!tool) {
-    sendError(id, -32602, `Unknown tool: ${params.name}`);
+    session.sendError(id, -32602, `Unknown tool: ${params.name}`);
     return;
   }
 
   const p = params.arguments ?? {};
 
   if (params.name === "obsidian_delete_folder") {
-    await handleDeleteFolder(id, p);
+    await handleDeleteFolder(id, p, session);
     return;
   }
 
   if (params.name === "obsidian_search_and_replace") {
-    await handleSearchAndReplace(id, p);
+    await handleSearchAndReplace(id, p, session);
     return;
   }
 
@@ -1373,7 +1382,7 @@ async function handleToolCall(id, params) {
   try {
     cliArgs = applyFixedVaultArgs(tool.buildArgs(p));
   } catch (err) {
-    sendError(id, -32602, err instanceof Error ? err.message : String(err));
+    session.sendError(id, -32602, err instanceof Error ? err.message : String(err));
     return;
   }
 
@@ -1388,7 +1397,7 @@ async function handleToolCall(id, params) {
     const result = await runObsidianCliRaw(cliArgs, timeoutMs);
     const isError = result.timedOut || result.code !== 0;
 
-    sendResponse(id, {
+    session.sendResponse(id, {
       content: [
         {
           type: "text",
@@ -1407,7 +1416,7 @@ async function handleToolCall(id, params) {
       isError
     });
   } catch (error) {
-    sendResponse(id, {
+    session.sendResponse(id, {
       content: [
         {
           type: "text",
@@ -1425,12 +1434,12 @@ async function handleToolCall(id, params) {
 // Message routing
 // ---------------------------------------------------------------------------
 
-async function handleMessage(message) {
+async function handleMessage(message, session = stdioSession) {
   if (!message || typeof message !== "object") return;
 
   const { id, method, params } = message;
   if (!method || typeof method !== "string") {
-    if (id !== undefined) sendError(id, -32600, "Invalid Request");
+    if (id !== undefined) session.sendError(id, -32600, "Invalid Request");
     return;
   }
 
@@ -1439,7 +1448,7 @@ async function handleMessage(message) {
   }
 
   if (method === "ping") {
-    if (id !== undefined) sendResponse(id, {});
+    if (id !== undefined) session.sendResponse(id, {});
     return;
   }
 
@@ -1447,14 +1456,14 @@ async function handleMessage(message) {
     if (id === undefined) return;
     const protocolVersion = negotiateProtocolVersion(params?.protocolVersion);
     if (!protocolVersion) {
-      sendError(id, -32602, "Unsupported protocol version", {
+      session.sendError(id, -32602, "Unsupported protocol version", {
         requested: params?.protocolVersion,
         supported: SUPPORTED_PROTOCOL_VERSIONS
       });
       return;
     }
 
-    sendResponse(id, {
+    session.sendResponse(id, {
       protocolVersion,
       capabilities: { tools: { listChanged: false } },
       serverInfo: { name: SERVER_NAME, version: SERVER_VERSION }
@@ -1464,7 +1473,7 @@ async function handleMessage(message) {
 
   if (method === "tools/list") {
     if (id === undefined) return;
-    sendResponse(id, {
+    session.sendResponse(id, {
       tools: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))
     });
     return;
@@ -1472,24 +1481,220 @@ async function handleMessage(message) {
 
   if (method === "tools/call") {
     if (id === undefined) return;
-    await handleToolCall(id, params);
+    await handleToolCall(id, params, session);
     return;
   }
 
   if (id !== undefined) {
-    sendError(id, -32601, `Method not found: ${method}`);
+    session.sendError(id, -32601, `Method not found: ${method}`);
   }
 }
 
+const http = require("http");
+
+const activeSessions = new Map();
+
+function startHttpServer(port) {
+  const server = http.createServer(async (req, res) => {
+    // Enable CORS
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, mcp-session-id");
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(200);
+      res.end();
+      return;
+    }
+
+    const parsedUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+    const pathname = parsedUrl.pathname;
+
+    // --- Legacy / Standard SSE Transport ---
+    if (pathname === "/sse" && req.method === "GET") {
+      const sessionId = Math.random().toString(36).substring(2, 15);
+      
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive"
+      });
+
+      const pingInterval = setInterval(() => {
+        res.write(":\n\n");
+      }, 15000);
+
+      const session = {
+        res,
+        sessionId,
+        sendResponse(id, result) {
+          res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, result })}\n\n`);
+        },
+        sendError(id, code, message, data) {
+          const errPayload = { code, message };
+          if (data !== undefined) errPayload.data = data;
+          res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, error: errPayload })}\n\n`);
+        }
+      };
+
+      activeSessions.set(sessionId, session);
+      res.write(`event: endpoint\ndata: /messages?sessionId=${sessionId}\n\n`);
+
+      req.on("close", () => {
+        clearInterval(pingInterval);
+        activeSessions.delete(sessionId);
+      });
+      return;
+    }
+
+    if (pathname === "/messages" && req.method === "POST") {
+      const sessionId = parsedUrl.searchParams.get("sessionId");
+      const session = activeSessions.get(sessionId);
+      if (!session) {
+        res.writeHead(404, { "Content-Type": "text/plain" });
+        res.end("Session not found");
+        return;
+      }
+
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", async () => {
+        let message;
+        try {
+          message = JSON.parse(body);
+        } catch (err) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("Invalid JSON");
+          return;
+        }
+
+        res.writeHead(202, { "Content-Type": "text/plain" });
+        res.end("Accepted");
+
+        try {
+          await handleMessage(message, session);
+        } catch (err) {
+          if (message && message.id !== undefined) {
+            session.sendError(message.id, -32603, "Internal error", {
+              message: err instanceof Error ? err.message : String(err)
+            });
+          }
+        }
+      });
+      return;
+    }
+
+    // --- Modern / Streamable HTTP Transport ---
+    if (pathname === "/mcp") {
+      if (req.method === "GET") {
+        const sessionId = req.headers["mcp-session-id"] || Math.random().toString(36).substring(2, 15);
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          "Connection": "keep-alive"
+        });
+
+        const pingInterval = setInterval(() => {
+          res.write(":\n\n");
+        }, 15000);
+
+        const session = {
+          res,
+          sessionId,
+          sendResponse(id, result) {
+            res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, result })}\n\n`);
+          },
+          sendError(id, code, message, data) {
+            const errPayload = { code, message };
+            if (data !== undefined) errPayload.data = data;
+            res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, error: errPayload })}\n\n`);
+          }
+        };
+
+        activeSessions.set(sessionId, session);
+
+        req.on("close", () => {
+          clearInterval(pingInterval);
+          activeSessions.delete(sessionId);
+        });
+        return;
+      }
+
+      if (req.method === "POST") {
+        let body = "";
+        req.on("data", (chunk) => { body += chunk; });
+        req.on("end", async () => {
+          let message;
+          try {
+            message = JSON.parse(body);
+          } catch (err) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32700, message: "Parse error" } }));
+            return;
+          }
+
+          let responded = false;
+          const syncSession = {
+            sendResponse(id, result) {
+              if (responded) return;
+              responded = true;
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+            },
+            sendError(id, code, message, data) {
+              if (responded) return;
+              responded = true;
+              const errPayload = { code, message };
+              if (data !== undefined) errPayload.data = data;
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ jsonrpc: "2.0", id, error: errPayload }));
+            }
+          };
+
+          try {
+            await handleMessage(message, syncSession);
+          } catch (err) {
+            if (!responded && message && message.id !== undefined) {
+              syncSession.sendError(message.id, -32603, "Internal error", {
+                message: err instanceof Error ? err.message : String(err)
+              });
+            }
+          }
+        });
+        return;
+      }
+    }
+
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.end("Not Found");
+  });
+
+  server.listen(port, () => {
+    console.error(`obsidian-cli-mcp server running on HTTP port ${port}`);
+  });
+}
+
 // ---------------------------------------------------------------------------
-// Stdin wiring
+// Stdin wiring & entrypoint
 // ---------------------------------------------------------------------------
 
-process.stdin.on("data", (chunk) => {
-  inputBuffer = Buffer.concat([inputBuffer, chunk]);
-  maybeProcessInput();
-});
+const args = process.argv.slice(2);
+const portIndex = args.indexOf("--port") !== -1 ? args.indexOf("--port") : args.indexOf("-p");
+let port = process.env.PORT;
 
-process.stdin.on("end", () => {
-  process.exit(0);
-});
+if (portIndex !== -1 && args[portIndex + 1]) {
+  port = args[portIndex + 1];
+}
+
+if (port) {
+  startHttpServer(parseInt(port, 10));
+} else {
+  process.stdin.on("data", (chunk) => {
+    inputBuffer = Buffer.concat([inputBuffer, chunk]);
+    maybeProcessInput();
+  });
+
+  process.stdin.on("end", () => {
+    process.exit(0);
+  });
+}
