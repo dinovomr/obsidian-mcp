@@ -6,7 +6,7 @@ const { spawn } = require("child_process");
 
 const SERVER_NAME = "obsidian-cli-mcp";
 const SERVER_VERSION = "0.3.0";
-const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
+const SUPPORTED_PROTOCOL_VERSIONS = ["2024-11-05","2024-10-07","2025-11-25","2025-06-18","2025-03-26"];
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30000;
 const DEFAULT_READY_TIMEOUT_MS = 45000;
@@ -1119,7 +1119,7 @@ async function resolveRelativePath(file, pathParam) {
   if (pathParam) {
     return pathParam;
   }
-  
+
   let evalCode;
   if (file) {
     const escapedFile = file.replace(/'/g, "\\'");
@@ -1127,13 +1127,13 @@ async function resolveRelativePath(file, pathParam) {
   } else {
     evalCode = `app.workspace.getActiveFile()?.path || ''`;
   }
-  
+
   const cliArgs = applyFixedVaultArgs(["eval", `code=${evalCode}`]);
   const result = await runObsidianCliRaw(cliArgs, DEFAULT_TIMEOUT_MS);
   if (result.code !== 0 || result.timedOut) {
     throw new Error(`Failed to resolve file via Obsidian CLI: ${result.stderr}`);
   }
-  
+
   const match = result.stdout.match(/^=>\s*(.*)/m);
   const resolvedPath = match ? match[1].trim() : "";
   if (!resolvedPath) {
@@ -1513,7 +1513,7 @@ function startHttpServer(port) {
     // --- Legacy / Standard SSE Transport ---
     if (pathname === "/sse" && req.method === "GET") {
       const sessionId = Math.random().toString(36).substring(2, 15);
-      
+
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
