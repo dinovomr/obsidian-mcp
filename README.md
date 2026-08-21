@@ -1,164 +1,295 @@
-# Obsidian MCP Server
+# Obsidian MCP Server (`obsidian-cli-mcp`)
 
-A stdio MCP server that exposes Obsidian CLI commands as MCP tools.
+A high-performance Model Context Protocol (MCP) server that exposes the Obsidian Command Line Interface (CLI) and note management utilities as MCP tools for AI assistants (Claude, VS Code, Cursor, Cline, Roo Code, and more).
 
-## Requirements
+---
 
-- Node.js 18+
-- Obsidian desktop app
-- Obsidian CLI enabled in Obsidian:
-  - Settings > General > Command-line interface
+## Features
 
-## Install
+- **Dual Transport Modes**: Supports both standard input/output (**stdio**) and **HTTP / SSE** (Streamable HTTP & standard Server-Sent Events).
+- **23+ Specialized Tools**: Direct support for files, folders, notes, search, daily notes, tags, links, backlinks, properties (frontmatter), tasks, outlines, word count, templates, and vault metadata.
+- **Native CLI Escape Hatch**: Run any arbitrary Obsidian CLI command via `obsidian_cli`.
+- **Fast Search & Replace**: High-speed in-note search and replace powered by `ripgrep` (`rg`).
+- **Safe Directory Operations**: Safe recursive folder deletion tool (`obsidian_delete_folder`) strictly bounded to the vault root.
+- **Auto-Discovery & Binary Resolution**: Automatic path detection for Obsidian CLI and ripgrep across macOS, Linux, and Windows.
+- **Vault Pinning**: Pin a specific Obsidian vault globally or target vaults per operation.
+- **Concurrency & Reliability**: Built-in semaphore (4 concurrent executions) and automatic readiness probing (`ensureObsidianReady`).
 
-Run in this project directory:
+---
 
+## Prerequisites
+
+1. **Node.js**: v18.0.0 or higher.
+2. **Obsidian Desktop App**: Installed and running.
+3. **Obsidian CLI Enabled**:
+   - Open Obsidian.
+   - Navigate to **Settings** > **General** > **Command-line interface**.
+   - Enable the CLI toggle.
+4. **ripgrep (`rg`)** *(Optional, recommended)*: Required for the `obsidian_search_and_replace` tool.
+
+---
+
+## Installation
+
+Clone the repository and install dependencies:
+
+```bash
+git clone https://github.com/dinovomr/obsidian-mcp.git
+cd obsidian-mcp
 npm install
+```
 
-## How command resolution works
+---
 
-The server resolves the Obsidian CLI executable in this order:
+## CLI Usage & Transport Modes
 
-1. OBSIDIAN_CLI_COMMAND environment variable (if set)
-2. Platform defaults
+`obsidian-cli-mcp.js` can run in **stdio** mode (default for local desktop clients) or in **HTTP/SSE** mode (for remote connections or shared services).
 
-Platform defaults:
+### 1. Stdio Mode (Default)
 
-- Windows: Obsidian.com, obsidian, obsidian.exe, obsidian.cmd, obsidian.com
-- macOS/Linux: obsidian
+When no port is specified, the server communicates over standard I/O using framed JSON-RPC (`Content-Length` headers) with raw newline-delimited JSON fallback.
 
-If OBSIDIAN_CLI_COMMAND is set, it is always tried first.
+```bash
+node obsidian-cli-mcp.js
+```
 
-## Usage: default behavior (no override)
+### 2. HTTP / SSE Mode
 
-Start the server with normal command discovery:
+To run as an HTTP server, pass a port using the command line switch or the `PORT` environment variable:
 
-node ./obsidian-cli-mcp.js
+#### CLI Switches:
+- `-p <port>` or `--port <port>`: Start HTTP server on the specified port.
 
-This uses the platform default candidate list shown above.
+```bash
+# Using -p
+node obsidian-cli-mcp.js -p 3000
 
-## Usage: override behavior (OBSIDIAN_CLI_COMMAND)
+# Using --port
+node obsidian-cli-mcp.js --port 8080
+```
 
-Use this when PATH discovery is not reliable or you want a specific executable.
+#### Environment Variable:
+- `PORT=<port>`: Start HTTP server on the specified port.
 
-### Windows PowerShell
+```bash
+PORT=3000 node obsidian-cli-mcp.js
+```
 
-$env:OBSIDIAN_CLI_COMMAND = "obsidian.cmd"
-node ./obsidian-cli-mcp.js
+### HTTP Endpoints
 
-### Windows cmd.exe
+When running in HTTP mode, the server exposes the following endpoints (with full CORS support):
 
-set OBSIDIAN_CLI_COMMAND=obsidian.cmd
-node .\obsidian-cli-mcp.js
+| Endpoint | Method | Description |
+| :--- | :--- | :--- |
+| `/mcp` | `GET` | **Streamable HTTP SSE Stream**: Opens an SSE stream for server-to-client notifications and responses. Supports optional `mcp-session-id` header. |
+| `/mcp` | `POST` | **Streamable HTTP JSON-RPC**: Send JSON-RPC requests directly. Returns JSON response synchronously or dispatches via active SSE session. |
+| `/sse` | `GET` | **Standard SSE Transport**: Connects SSE stream and advertises the `/messages?sessionId=...` endpoint. |
+| `/messages` | `POST` | **Standard SSE Message Handler**: Accepts JSON-RPC messages for a given `?sessionId=...` query parameter (returns `202 Accepted`). |
 
-### macOS/Linux (bash/zsh)
+---
 
-export OBSIDIAN_CLI_COMMAND="obsidian"
-node ./obsidian-cli-mcp.js
+## Configuration & Environment Variables
 
-You can also provide a full executable path, for example:
+You can configure the server using environment variables or a `.env` file in the project root (loaded automatically via `dotenv`):
 
-- C:\\Users\\you\\AppData\\Roaming\\npm\\obsidian.cmd
-- /usr/local/bin/obsidian
+| Variable | Description | Default |
+| :--- | :--- | :--- |
+| `OBSIDIAN_VAULT_PATH` / `OBSIDIAN_VAULT` | Absolute path or name of the Obsidian vault to pin for all operations. | Auto-detected / Active vault |
+| `OBSIDIAN_CLI_COMMAND` | Custom path or executable name for the Obsidian CLI binary. | Auto-detected |
+| `PORT` | Port number to run the HTTP/SSE server. | *(stdio mode if unset)* |
 
-## Optional vault pinning
+### How Command Resolution Works
 
-To force a single vault for all tool calls, set OBSIDIAN_VAULT_PATH.
+If `OBSIDIAN_CLI_COMMAND` is set, it is always prioritized first. Otherwise, the server automatically searches standard locations:
 
-### Windows PowerShell
+- **macOS / Linux**:
+  1. `obsidian` (in `PATH`)
+  2. `obsidian-cli` (in `PATH`)
+  3. `/usr/local/bin/obsidian` & `/usr/local/bin/obsidian-cli`
+  4. `/opt/homebrew/bin/obsidian` & `/opt/homebrew/bin/obsidian-cli`
+  5. `/Applications/Obsidian.app/Contents/MacOS/Obsidian` (Official macOS binary fallback)
+- **Windows**:
+  1. `obsidian`, `obsidian.cmd`, `obsidian.exe`, `obsidian.com`, `Obsidian.com`
 
-$env:OBSIDIAN_VAULT_PATH = "C:\\Vaults\\Main"
-node ./obsidian-cli-mcp.js
+---
 
-### macOS/Linux
+## Client Setup Examples
 
-export OBSIDIAN_VAULT_PATH="/Users/you/Vaults/Main"
-node ./obsidian-cli-mcp.js
+### Claude Desktop
 
-## Claude Desktop config
+Edit your Claude Desktop configuration file:
+- **macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
+- **Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
 
-Update your Claude Desktop MCP config file to include this server.
-
-Typical config file locations:
-
-- Windows: %APPDATA%\\Claude\\claude_desktop_config.json
-- macOS: ~/Library/Application Support/Claude/claude_desktop_config.json
-
-### Default command resolution (no override)
+#### Stdio Mode (Recommended for local setup)
 
 ```json
 {
   "mcpServers": {
     "obsidian": {
       "command": "node",
-      "args": ["/absolute/path/to/obsidian-cli-mcp.js"],
+      "args": ["/absolute/path/to/obsidian-mcp/obsidian-cli-mcp.js"],
       "env": {
-        "OBSIDIAN_VAULT_PATH": "/absolute/path/to/your/vault"
+        "OBSIDIAN_VAULT_PATH": "/Users/you/Documents/MyVault"
       }
     }
   }
 }
 ```
 
-### With OBSIDIAN_CLI_COMMAND override
+#### With Custom Binary Override (e.g. Windows)
 
 ```json
 {
   "mcpServers": {
     "obsidian": {
       "command": "node",
-      "args": ["/absolute/path/to/obsidian-cli-mcp.js"],
+      "args": ["C:\\path\\to\\obsidian-mcp\\obsidian-cli-mcp.js"],
       "env": {
         "OBSIDIAN_CLI_COMMAND": "obsidian.cmd",
-        "OBSIDIAN_VAULT_PATH": "C:\\Vaults\\Main"
+        "OBSIDIAN_VAULT_PATH": "C:\\Users\\you\\Documents\\MyVault"
       }
     }
   }
 }
 ```
 
-On macOS/Linux override, use `"OBSIDIAN_CLI_COMMAND": "obsidian"` or a full executable path.
+#### HTTP / SSE Mode
 
-## VS Code MCP config
-
-In VS Code MCP server settings, add a stdio server with:
-
-- command: node
-- args: ["/absolute/path/to/obsidian-cli-mcp.js"]
-- env (optional): OBSIDIAN_CLI_COMMAND, OBSIDIAN_VAULT_PATH
-
-If you are editing JSON directly, use the same server shape your VS Code MCP extension expects.
-
-### Example server entry (default)
+If you are running the server in the background on port `3000` (`node obsidian-cli-mcp.js --port 3000`):
 
 ```json
 {
-  "command": "node",
-  "args": ["/absolute/path/to/obsidian-cli-mcp.js"],
-  "env": {
-    "OBSIDIAN_VAULT_PATH": "/absolute/path/to/your/vault"
+  "mcpServers": {
+    "obsidian": {
+      "url": "http://localhost:3000/sse"
+    }
   }
 }
 ```
 
-### Example server entry (override)
+---
+
+### VS Code / Cursor / Roo Code / Cline
+
+In your MCP settings configuration (`mcpSettings.json` or `.vscode/mcp.json`):
 
 ```json
 {
-  "command": "node",
-  "args": ["/absolute/path/to/obsidian-cli-mcp.js"],
-  "env": {
-    "OBSIDIAN_CLI_COMMAND": "obsidian.cmd",
-    "OBSIDIAN_VAULT_PATH": "C:\\Vaults\\Main"
+  "mcpServers": {
+    "obsidian": {
+      "command": "node",
+      "args": ["/absolute/path/to/obsidian-mcp/obsidian-cli-mcp.js"],
+      "env": {
+        "OBSIDIAN_VAULT_PATH": "/path/to/your/vault"
+      }
+    }
   }
 }
 ```
+
+---
+
+## Available MCP Tools
+
+### 1. Files & Folders
+- **`obsidian_files_list`**: List files in the vault.
+  - Arguments: `folder` (string), `ext` (string), `total` (boolean).
+- **`obsidian_folders_list`**: List folders in the vault.
+  - Arguments: `folder` (string), `total` (boolean).
+- **`obsidian_note_read`**: Read full markdown content of a note.
+  - Arguments: `file` (string, wikilink resolution), `path` (string, vault-relative path).
+- **`obsidian_note_create`**: Create a new note.
+  - Arguments: `name` (string), `path` (string), `content` (string), `template` (string), `overwrite` (boolean), `open` (boolean), `newtab` (boolean).
+- **`obsidian_note_append`**: Append content to a note (targets active note if file/path omitted).
+  - Arguments: `content` (string, required), `file` (string), `path` (string), `inline` (boolean).
+- **`obsidian_note_prepend`**: Prepend content to a note.
+  - Arguments: `content` (string, required), `file` (string), `path` (string), `inline` (boolean).
+- **`obsidian_note_move`**: Move a note or folder (internal links auto-updated).
+  - Arguments: `destination` (string, required), `file` (string), `path` (string).
+- **`obsidian_note_rename`**: Rename a note (internal links auto-updated).
+  - Arguments: `name` (string, required), `file` (string), `path` (string).
+- **`obsidian_note_delete`**: Delete a note (moves to trash by default).
+  - Arguments: `file` (string), `path` (string), `permanent` (boolean).
+- **`obsidian_delete_folder`**: Recursively delete a folder inside the vault.
+  - Arguments: `path` (string, required).
+
+### 2. Search & Replace
+- **`obsidian_search`**: Search vault by plain text, tags (`[tag:name]`), or properties (`[property:value]`).
+  - Arguments: `query` (string, required), `path` (string), `limit` (integer), `total` (boolean), `case` (boolean), `format` (`"text"` \| `"json"`).
+- **`obsidian_search_context`**: Search vault and return matching snippets with context lines.
+  - Arguments: `query` (string, required), `path` (string), `limit` (integer), `case` (boolean), `format` (`"text"` \| `"json"`).
+- **`obsidian_search_and_replace`**: Fast search and replace within a note using ripgrep.
+  - Arguments: `search` (string, required), `replace` (string, required), `file` (string), `path` (string), `regex` (boolean), `caseSensitive` (boolean).
+
+### 3. Daily Notes
+- **`obsidian_daily_read`**: Read today's daily note content.
+- **`obsidian_daily_path`**: Get file path of today's daily note.
+- **`obsidian_daily_append`**: Append content to today's daily note.
+  - Arguments: `content` (string, required), `paneType` (`"tab"` \| `"split"` \| `"window"`), `inline` (boolean), `open` (boolean).
+- **`obsidian_daily_prepend`**: Prepend content to today's daily note.
+  - Arguments: `content` (string, required), `paneType` (`"tab"` \| `"split"` \| `"window"`), `inline` (boolean), `open` (boolean).
+
+### 4. Tags & Links
+- **`obsidian_tags_list`**: List all tags or tags in a note.
+  - Arguments: `file` (string), `path` (string), `counts` (boolean), `sort` (`"count"`), `total` (boolean), `active` (boolean), `format` (`"json"` \| `"tsv"` \| `"csv"`).
+- **`obsidian_links`**: List outgoing links from a note.
+  - Arguments: `file` (string), `path` (string), `total` (boolean).
+- **`obsidian_backlinks`**: List incoming links to a note.
+  - Arguments: `file` (string), `path` (string), `counts` (boolean), `total` (boolean), `format` (`"json"` \| `"tsv"` \| `"csv"`).
+- **`obsidian_orphans`**: List notes with no incoming links.
+  - Arguments: `total` (boolean), `all` (boolean).
+- **`obsidian_unresolved_links`**: List broken/unresolved links across the vault.
+  - Arguments: `total` (boolean), `counts` (boolean), `verbose` (boolean), `format` (`"json"` \| `"tsv"` \| `"csv"`).
+
+### 5. Properties (Frontmatter)
+- **`obsidian_properties`**: List properties in the vault or a note.
+  - Arguments: `file` (string), `path` (string), `name` (string), `sort` (`"count"`), `total` (boolean), `counts` (boolean), `active` (boolean), `format` (`"yaml"` \| `"json"` \| `"tsv"`).
+- **`obsidian_property_set`**: Set or update frontmatter property.
+  - Arguments: `name` (string, required), `value` (string, required), `type` (`"text"` \| `"list"` \| `"number"` \| `"checkbox"` \| `"date"` \| `"datetime"`), `file` (string), `path` (string).
+- **`obsidian_property_remove`**: Remove frontmatter property.
+  - Arguments: `name` (string, required), `file` (string), `path` (string).
+
+### 6. Tasks, Outline & Word Count
+- **`obsidian_tasks`**: Query tasks across the vault or within a note.
+  - Arguments: `file` (string), `path` (string), `status` (string), `total` (boolean), `done` (boolean), `todo` (boolean), `verbose` (boolean), `active` (boolean), `daily` (boolean), `format` (`"json"` \| `"tsv"` \| `"csv"`).
+- **`obsidian_outline`**: Get heading outline and structure of a note.
+  - Arguments: `file` (string), `path` (string), `format` (`"tree"` \| `"md"` \| `"json"`), `total` (boolean).
+- **`obsidian_wordcount`**: Count words/characters in a note or the entire vault.
+  - Arguments: `file` (string), `path` (string), `words` (boolean), `characters` (boolean).
+
+### 7. Templates & Vault Metadata
+- **`obsidian_templates_list`**: List all available templates.
+  - Arguments: `total` (boolean).
+- **`obsidian_template_insert`**: Insert a template into the active note.
+  - Arguments: `name` (string, required).
+- **`obsidian_vaults_list`**: List known vaults.
+  - Arguments: `total` (boolean), `verbose` (boolean).
+- **`obsidian_recents`**: List recently opened/modified files.
+  - Arguments: `total` (boolean).
+- **`obsidian_version`**: Return current Obsidian application version.
+
+### 8. CLI Escape Hatch
+- **`obsidian_cli`**: Execute any raw Obsidian CLI command directly (e.g. plugins, sync, workspaces, bookmarks, themes).
+  - Arguments:
+    - `args` (string[], required): Command tokens, e.g. `["plugin:enable", "id=dataview"]` or `["sync:status"]`.
+    - `timeoutMs` (integer, optional): Timeout in milliseconds (1000–120000, default: 30000).
+
+---
 
 ## Troubleshooting
 
-If you see "Obsidian CLI executable not found":
+1. **"Obsidian CLI executable not found"**:
+   - Ensure CLI is enabled under Obsidian **Settings** > **General** > **Command-line interface**.
+   - Restart your terminal or host application.
+   - If using custom binary installations or non-standard PATHs, set `OBSIDIAN_CLI_COMMAND` to the full executable path.
+2. **Obsidian launch delays / timeouts**:
+   - The server probes Obsidian readiness using `obsidian version` with a 45-second timeout window. Ensure Obsidian is allowed to launch on your OS without blocking prompts.
+3. **`obsidian_search_and_replace` fails**:
+   - Ensure `ripgrep` (`rg`) is installed on your system and accessible via PATH or standard binary paths (`/opt/homebrew/bin/rg`, `/usr/local/bin/rg`, etc.).
 
-1. Confirm Obsidian CLI is enabled in Obsidian settings.
-2. Restart your terminal after enabling CLI.
-3. Set OBSIDIAN_CLI_COMMAND explicitly and retry.
-4. Run your target command manually in terminal first to verify it launches.
+---
+
+## License
+
+ISC

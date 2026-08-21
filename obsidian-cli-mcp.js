@@ -1498,21 +1498,39 @@ function startHttpServer(port) {
   const server = http.createServer(async (req, res) => {
     // Enable CORS
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, mcp-session-id");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, HEAD");
+    res.setHeader("Access-Control-Allow-Headers", "*");
+    res.setHeader("Access-Control-Expose-Headers", "*");
 
-    if (req.method === "OPTIONS") {
+    if (req.method === "OPTIONS" || req.method === "HEAD") {
       res.writeHead(200);
       res.end();
       return;
     }
 
     const parsedUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
-    const pathname = parsedUrl.pathname;
+    const pathname = parsedUrl.pathname.replace(/\/+$/, "") || "/";
+    const acceptsSse = req.headers.accept && req.headers.accept.includes("text/event-stream");
 
-    // --- Legacy / Standard SSE Transport ---
-    if (pathname === "/sse" && req.method === "GET") {
-      const sessionId = Math.random().toString(36).substring(2, 15);
+    // --- Health Check / Info Probe for bare GET requests ---
+    if (pathname === "/" && req.method === "GET" && !acceptsSse) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        status: "ok",
+        server: SERVER_NAME,
+        version: SERVER_VERSION,
+        endpoints: {
+          sse: "/sse",
+          messages: "/messages",
+          mcp: "/mcp"
+        }
+      }, null, 2));
+      return;
+    }
+
+    // --- Universal SSE Transport (/, /sse, /mcp) ---
+    if ((pathname === "/sse" || pathname === "/mcp" || (pathname === "/" && acceptsSse)) && req.method === "GET") {
+      const sessionId = req.headers["mcp-session-id"] || Math.random().toString(36).substring(2, 15);
 
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
@@ -1538,6 +1556,7 @@ function startHttpServer(port) {
       };
 
       activeSessions.set(sessionId, session);
+      // Advertise message endpoint for SSE clients
       res.write(`event: endpoint\ndata: /messages?sessionId=${sessionId}\n\n`);
 
       req.on("close", () => {
@@ -1547,87 +1566,18 @@ function startHttpServer(port) {
       return;
     }
 
-    if (pathname === "/messages" && req.method === "POST") {
-      const sessionId = parsedUrl.searchParams.get("sessionId");
+    if ((pathname === "/messages" || pathname === "/sse") && req.method === "POST") {
+      const sessionId = parsedUrl.searchParams.get("sessionId") || req.headers["mcp-session-id"];
       const session = activeSessions.get(sessionId);
       if (!session) {
-        res.writeHead(404, { "Content-Type": "text/plain" });
-        res.end("Session not found");
-        return;
-      }
-
-      let body = "";
-      req.on("data", (chunk) => { body += chunk; });
-      req.on("end", async () => {
-        let message;
-        try {
-          message = JSON.parse(body);
-        } catch (err) {
-          res.writeHead(400, { "Content-Type": "text/plain" });
-          res.end("Invalid JSON");
-          return;
-        }
-
-        res.writeHead(202, { "Content-Type": "text/plain" });
-        res.end("Accepted");
-
-        try {
-          await handleMessage(message, session);
-        } catch (err) {
-          if (message && message.id !== undefined) {
-            session.sendError(message.id, -32603, "Internal error", {
-              message: err instanceof Error ? err.message : String(err)
-            });
-          }
-        }
-      });
-      return;
-    }
-
-    // --- Modern / Streamable HTTP Transport ---
-    if (pathname === "/mcp") {
-      if (req.method === "GET") {
-        const sessionId = req.headers["mcp-session-id"] || Math.random().toString(36).substring(2, 15);
-        res.writeHead(200, {
-          "Content-Type": "text/event-stream",
-          "Cache-Control": "no-cache",
-          "Connection": "keep-alive"
-        });
-
-        const pingInterval = setInterval(() => {
-          res.write(":\n\n");
-        }, 15000);
-
-        const session = {
-          res,
-          sessionId,
-          sendResponse(id, result) {
-            res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, result })}\n\n`);
-          },
-          sendError(id, code, message, data) {
-            const errPayload = { code, message };
-            if (data !== undefined) errPayload.data = data;
-            res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, error: errPayload })}\n\n`);
-          }
-        };
-
-        activeSessions.set(sessionId, session);
-
-        req.on("close", () => {
-          clearInterval(pingInterval);
-          activeSessions.delete(sessionId);
-        });
-        return;
-      }
-
-      if (req.method === "POST") {
+        // If not in active sessions, try direct sync response
         let body = "";
         req.on("data", (chunk) => { body += chunk; });
         req.on("end", async () => {
           let message;
           try {
             message = JSON.parse(body);
-          } catch (err) {
+          } catch {
             res.writeHead(400, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32700, message: "Parse error" } }));
             return;
@@ -1663,6 +1613,78 @@ function startHttpServer(port) {
         });
         return;
       }
+
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", async () => {
+        let message;
+        try {
+          message = JSON.parse(body);
+        } catch (err) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("Invalid JSON");
+          return;
+        }
+
+        res.writeHead(202, { "Content-Type": "text/plain" });
+        res.end("Accepted");
+
+        try {
+          await handleMessage(message, session);
+        } catch (err) {
+          if (message && message.id !== undefined) {
+            session.sendError(message.id, -32603, "Internal error", {
+              message: err instanceof Error ? err.message : String(err)
+            });
+          }
+        }
+      });
+      return;
+    }
+
+    // --- Streamable HTTP Sync Transport (/mcp or /) ---
+    if ((pathname === "/mcp" || pathname === "/") && req.method === "POST") {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", async () => {
+        let message;
+        try {
+          message = JSON.parse(body);
+        } catch (err) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32700, message: "Parse error" } }));
+          return;
+        }
+
+        let responded = false;
+        const syncSession = {
+          sendResponse(id, result) {
+            if (responded) return;
+            responded = true;
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          },
+          sendError(id, code, message, data) {
+            if (responded) return;
+            responded = true;
+            const errPayload = { code, message };
+            if (data !== undefined) errPayload.data = data;
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ jsonrpc: "2.0", id, error: errPayload }));
+          }
+        };
+
+        try {
+          await handleMessage(message, syncSession);
+        } catch (err) {
+          if (!responded && message && message.id !== undefined) {
+            syncSession.sendError(message.id, -32603, "Internal error", {
+              message: err instanceof Error ? err.message : String(err)
+            });
+          }
+        }
+      });
+      return;
     }
 
     res.writeHead(404, { "Content-Type": "text/plain" });
