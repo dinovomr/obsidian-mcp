@@ -955,11 +955,13 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function spawnOnce(command, args, timeoutMs) {
+function spawnOnce(command, args, timeoutMs, useShell = false) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       // Windows command shims are often .cmd/.bat wrappers and need a shell.
-      shell: process.platform === "win32",
+      // Only enable shell mode when explicitly requested (Obsidian CLI), not for
+      // ripgrep or other tools that receive user-controlled args.
+      shell: process.platform === "win32" && useShell,
       windowsHide: true
     });
 
@@ -1035,7 +1037,7 @@ async function runObsidianCliRaw(args, timeoutMs) {
 
   for (const command of candidates) {
     try {
-      const result = await spawnOnce(command, args, timeoutMs);
+      const result = await spawnOnce(command, args, timeoutMs, true);
       resolvedCliCommand = command;
       return result;
     } catch (error) {
@@ -1122,8 +1124,7 @@ async function resolveRelativePath(file, pathParam) {
 
   let evalCode;
   if (file) {
-    const escapedFile = file.replace(/'/g, "\\'");
-    evalCode = `(() => { const f = app.metadataCache.getFirstLinkpathDest('${escapedFile}', ''); return f ? f.path : ''; })()`;
+    evalCode = `(() => { const f = app.metadataCache.getFirstLinkpathDest(${JSON.stringify(file)}, ''); return f ? f.path : ''; })()`;
   } else {
     evalCode = `app.workspace.getActiveFile()?.path || ''`;
   }
@@ -1201,16 +1202,7 @@ async function handleDeleteFolder(id, p, session) {
       throw new Error(`Target path is not a directory: ${p.path}`);
     }
 
-    let result;
-    if (process.platform === "win32") {
-      result = await spawnOnce("cmd.exe", ["/c", `rmdir /s /q "${resolvedPath}"`], DEFAULT_TIMEOUT_MS);
-    } else {
-      result = await spawnOnce("rm", ["-rf", resolvedPath], DEFAULT_TIMEOUT_MS);
-    }
-
-    if (result.code !== 0 || result.timedOut) {
-      throw new Error(`Failed to delete folder: ${result.stderr.trim() || 'Timeout'}`);
-    }
+    await fs.promises.rm(resolvedPath, { recursive: true, force: true });
 
     session.sendResponse(id, {
       content: [
@@ -1218,8 +1210,7 @@ async function handleDeleteFolder(id, p, session) {
           type: "text",
           text: JSON.stringify({
             success: true,
-            message: `Successfully deleted folder '${p.path}' and all of its contents.`,
-            exitCode: result.code
+            message: `Successfully deleted folder '${p.path}' and all of its contents.`
           }, null, 2)
         }
       ],
