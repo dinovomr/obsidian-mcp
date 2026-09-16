@@ -2,12 +2,14 @@
 require("dotenv").config({ quiet: true });
 const path = require("path");
 const fs = require("fs");
+const crypto = require("crypto");
 const { spawn } = require("child_process");
 
 const SERVER_NAME = "obsidian-cli-mcp";
 const SERVER_VERSION = "0.3.0";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2024-11-05","2024-10-07","2025-11-25","2025-06-18","2025-03-26"];
 const MAX_OUTPUT_BYTES = 1024 * 1024;
+const MAX_HTTP_BODY_BYTES = 10 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30000;
 const DEFAULT_READY_TIMEOUT_MS = 45000;
 const READY_POLL_INTERVAL_MS = 1500;
@@ -18,10 +20,10 @@ const CLI_COMMAND_OVERRIDE = (process.env.OBSIDIAN_CLI_COMMAND || "").trim();
 
 let inputBuffer = Buffer.alloc(0);
 let resolvedCliCommand = null;
-let resolvedRgCommand = null;
 let inputTransport = null;
 let activeCalls = 0;
 const callQueue = [];
+const notePatchLocks = new Map();
 
 function acquireSemaphore() {
   return new Promise((resolve) => {
@@ -623,18 +625,17 @@ const TOOLS = [
   },
   {
     name: "obsidian_search_and_replace",
-    description: "Search and replace text in a note using ripgrep. Targets the active note if neither 'file' nor 'path' is specified.",
+    description: "Atomically search and replace text in one note. An exact vault-relative 'path' is required to prevent ambiguous or accidental writes.",
     inputSchema: {
       type: "object",
       properties: {
         search: { type: "string", description: "Text pattern to search for" },
         replace: { type: "string", description: "Replacement text" },
-        file: { type: "string", description: "Note name (wikilink resolution)" },
-        path: { type: "string", description: "Exact path from vault root, e.g. 'Projects/MyNote.md'" },
+        path: { type: "string", description: "Exact non-empty path from vault root, e.g. 'Projects/MyNote.md'" },
         regex: { type: "boolean", description: "Whether to treat the search pattern as a regular expression (default: false)" },
         caseSensitive: { type: "boolean", description: "Whether search is case-sensitive (default: false)" }
       },
-      required: ["search", "replace"],
+      required: ["search", "replace", "path"],
       additionalProperties: false
     },
     buildArgs: () => {
@@ -954,14 +955,16 @@ function trimOutput(text) {
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
-
 function spawnOnce(command, args, timeoutMs, useShell = false) {
   return new Promise((resolve, reject) => {
+    // Windows command shims (.cmd/.bat) need a shell to execute.
+    // Native executables (.exe, or commands on macOS/Linux) should NOT use a shell,
+    // protecting against command injection or metacharacter distortion in user args.
+    const isWindowsBatch = process.platform === "win32" && (
+      command.toLowerCase().endsWith(".cmd") || command.toLowerCase().endsWith(".bat")
+    );
     const child = spawn(command, args, {
-      // Windows command shims are often .cmd/.bat wrappers and need a shell.
-      // Only enable shell mode when explicitly requested (Obsidian CLI), not for
-      // ripgrep or other tools that receive user-controlled args.
-      shell: process.platform === "win32" && useShell,
+      shell: isWindowsBatch && useShell,
       windowsHide: true
     });
 
@@ -1019,6 +1022,7 @@ function getCliCandidates() {
     candidates.push(
       "obsidian",          // Primary (PATH)
       "obsidian-cli",      // Community tool (PATH)
+      path.join(process.env.HOME || "", ".local", "bin", "obsidian"),
       "/usr/local/bin/obsidian",
       "/usr/local/bin/obsidian-cli",
       "/opt/homebrew/bin/obsidian",
@@ -1057,7 +1061,17 @@ async function runObsidianCliRaw(args, timeoutMs) {
   );
 }
 
+let isObsidianReady = false;
+
+function resetObsidianReady() {
+  isObsidianReady = false;
+}
+
 async function ensureObsidianReady(readyTimeoutMs) {
+  if (isObsidianReady) {
+    return;
+  }
+
   const startedAt = Date.now();
   let lastProbe = null;
 
@@ -1066,6 +1080,7 @@ async function ensureObsidianReady(readyTimeoutMs) {
     const probe = await runObsidianCliRaw(["version"], 10000);
     lastProbe = probe;
     if (!probe.timedOut && probe.code === 0) {
+      isObsidianReady = true;
       return;
     }
 
@@ -1080,71 +1095,6 @@ async function ensureObsidianReady(readyTimeoutMs) {
   }
 
   throw new Error(`Obsidian did not become ready within ${readyTimeoutMs}ms.`);
-}
-
-function getRgCandidates() {
-  const candidates = [];
-  if (process.platform === "win32") {
-    candidates.push("rg", "rg.exe");
-  } else {
-    candidates.push(
-      "rg",
-      "/opt/homebrew/bin/rg",
-      "/usr/local/bin/rg",
-      "/usr/bin/rg"
-    );
-  }
-  return [...new Set(candidates)];
-}
-
-async function runRgRaw(args, timeoutMs) {
-  const candidates = resolvedRgCommand ? [resolvedRgCommand] : getRgCandidates();
-  for (const command of candidates) {
-    try {
-      const result = await spawnOnce(command, args, timeoutMs);
-      resolvedRgCommand = command;
-      return result;
-    } catch (error) {
-      if (error && error.code === "ENOENT") {
-        if (resolvedRgCommand === command) {
-          resolvedRgCommand = null;
-        }
-        continue;
-      }
-      throw error;
-    }
-  }
-  throw new Error(`ripgrep (rg) executable not found. Tried: ${getRgCandidates().join(", ")}`);
-}
-
-async function resolveRelativePath(file, pathParam) {
-  if (pathParam) {
-    return pathParam;
-  }
-
-  let evalCode;
-  if (file) {
-    evalCode = `(() => { const f = app.metadataCache.getFirstLinkpathDest(${JSON.stringify(file)}, ''); return f ? f.path : ''; })()`;
-  } else {
-    evalCode = `app.workspace.getActiveFile()?.path || ''`;
-  }
-
-  const cliArgs = applyFixedVaultArgs(["eval", `code=${evalCode}`]);
-  const result = await runObsidianCliRaw(cliArgs, DEFAULT_TIMEOUT_MS);
-  if (result.code !== 0 || result.timedOut) {
-    throw new Error(`Failed to resolve file via Obsidian CLI: ${result.stderr}`);
-  }
-
-  const match = result.stdout.match(/^=>\s*(.*)/m);
-  const resolvedPath = match ? match[1].trim() : "";
-  if (!resolvedPath) {
-    if (file) {
-      throw new Error(`File not found: ${file}`);
-    } else {
-      throw new Error("No active file found in Obsidian workspace.");
-    }
-  }
-  return resolvedPath;
 }
 
 async function getAbsoluteVaultPath() {
@@ -1172,25 +1122,29 @@ const stdioSession = {
 };
 
 async function handleDeleteFolder(id, p, session) {
-  if (!p.path) {
+  if (typeof p.path !== "string" || p.path.trim() === "") {
     session.sendError(id, -32602, "Missing required parameter: path");
+    return;
+  }
+
+  if (path.isAbsolute(p.path)) {
+    session.sendError(id, -32602, "Target path must be relative to the vault root.");
     return;
   }
 
   await acquireSemaphore();
   try {
     const vaultPath = await getAbsoluteVaultPath();
-    const absoluteFolderPath = path.join(vaultPath, p.path);
-    const resolvedPath = path.resolve(absoluteFolderPath);
-    const resolvedVaultPath = path.resolve(vaultPath);
+    const canonicalVaultPath = await fs.promises.realpath(vaultPath);
+    const requestedPath = path.resolve(canonicalVaultPath, p.path);
 
-    if (!resolvedPath.startsWith(resolvedVaultPath) || resolvedPath === resolvedVaultPath) {
+    if (!isPathInside(canonicalVaultPath, requestedPath)) {
       throw new Error("Target folder must be inside the Obsidian vault and cannot be the vault root itself.");
     }
 
     let stats;
     try {
-      stats = await fs.promises.stat(resolvedPath);
+      stats = await fs.promises.lstat(requestedPath);
     } catch (err) {
       if (err.code === "ENOENT") {
         throw new Error(`Folder does not exist: ${p.path}`);
@@ -1198,11 +1152,15 @@ async function handleDeleteFolder(id, p, session) {
       throw err;
     }
 
+    if (stats.isSymbolicLink()) {
+      throw new Error("Target folder must not be a symbolic link.");
+    }
+
     if (!stats.isDirectory()) {
       throw new Error(`Target path is not a directory: ${p.path}`);
     }
 
-    await fs.promises.rm(resolvedPath, { recursive: true, force: true });
+    await fs.promises.rm(requestedPath, { recursive: true, force: true });
 
     session.sendResponse(id, {
       content: [
@@ -1231,91 +1189,199 @@ async function handleDeleteFolder(id, p, session) {
   }
 }
 
+function isPathInside(parentPath, childPath) {
+  const relative = path.relative(parentPath, childPath);
+  return relative !== "" && !relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative);
+}
+
+function contentHash(content) {
+  return crypto.createHash("sha256").update(content).digest("hex");
+}
+
+function buildPatchedContent(content, p) {
+  if (typeof p.search !== "string" || typeof p.replace !== "string") {
+    throw new Error("search and replace must both be strings");
+  }
+  if (p.search.length === 0) {
+    throw new Error("search must not be empty");
+  }
+
+  if (!p.regex) {
+    if (p.caseSensitive) {
+      let matchCount = 0;
+      let cursor = 0;
+      while ((cursor = content.indexOf(p.search, cursor)) !== -1) {
+        matchCount += 1;
+        cursor += p.search.length;
+      }
+      return { matchCount, output: content.split(p.search).join(p.replace) };
+    }
+
+    const escapedSearch = p.search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = new RegExp(escapedSearch, "gi");
+    const matchCount = Array.from(content.matchAll(pattern)).length;
+    return { matchCount, output: content.replace(new RegExp(escapedSearch, "gi"), () => p.replace) };
+  }
+
+  // Multiline anchors preserve ripgrep's line-oriented ^ and $ behavior while
+  // still allowing an explicit \n in a pattern to span lines.
+  const flags = `gm${p.caseSensitive ? "" : "i"}`;
+  const pattern = new RegExp(p.search, flags);
+  const matchCount = Array.from(content.matchAll(pattern)).length;
+  // Re-create because matchAll advances the RegExp's lastIndex.
+  return { matchCount, output: content.replace(new RegExp(p.search, flags), p.replace) };
+}
+
+async function acquireNotePatchLock(lockKey) {
+  const previous = notePatchLocks.get(lockKey) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => { release = resolve; });
+  const chain = previous.then(() => current);
+  notePatchLocks.set(lockKey, chain);
+  await previous;
+
+  return () => {
+    release();
+    if (notePatchLocks.get(lockKey) === chain) notePatchLocks.delete(lockKey);
+  };
+}
+
+async function resolvePatchTarget(vaultPath, relativePath) {
+  if (typeof relativePath !== "string" || relativePath.trim() === "") {
+    throw new Error("A non-empty vault-relative path is required for note patching.");
+  }
+  if (path.isAbsolute(relativePath)) {
+    throw new Error("Patch path must be relative to the vault root.");
+  }
+
+  const canonicalVaultPath = await fs.promises.realpath(vaultPath);
+  const requestedPath = path.resolve(canonicalVaultPath, relativePath);
+  if (!isPathInside(canonicalVaultPath, requestedPath)) {
+    throw new Error("Patch path must remain inside the Obsidian vault.");
+  }
+
+  const stats = await fs.promises.lstat(requestedPath);
+  if (stats.isSymbolicLink()) throw new Error("Patch target must not be a symbolic link.");
+  if (!stats.isFile()) throw new Error("Patch target must be an existing regular file.");
+
+  const canonicalFilePath = await fs.promises.realpath(requestedPath);
+  if (!isPathInside(canonicalVaultPath, canonicalFilePath)) {
+    throw new Error("Patch target resolves outside the Obsidian vault.");
+  }
+
+  return {
+    absolutePath: canonicalFilePath,
+    relativePath: path.relative(canonicalVaultPath, canonicalFilePath),
+    mode: stats.mode & 0o777
+  };
+}
+
+async function writeFileAtomically(filePath, content, mode) {
+  const tempPath = path.join(
+    path.dirname(filePath),
+    `.${path.basename(filePath)}.mcp-patch-${process.pid}-${crypto.randomUUID()}`
+  );
+
+  try {
+    await fs.promises.writeFile(tempPath, content, { encoding: "utf8", mode, flag: "wx" });
+    await fs.promises.rename(tempPath, filePath);
+  } catch (error) {
+    await fs.promises.unlink(tempPath).catch(() => {});
+    throw error;
+  }
+}
+
+function sendPatchResponse(id, session, result, isError) {
+  session.sendResponse(id, {
+    content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+    isError
+  });
+}
+
 async function handleSearchAndReplace(id, p, session) {
-  if (p.search === undefined || p.replace === undefined) {
-    session.sendError(id, -32602, "Missing required parameters: search and replace");
+  if (typeof p.search !== "string" || typeof p.replace !== "string") {
+    session.sendError(id, -32602, "search and replace must both be strings");
+    return;
+  }
+  if (p.file !== undefined && p.path !== undefined) {
+    session.sendError(id, -32602, "Provide only path; file-based patching is ambiguous.");
+    return;
+  }
+  if (p.file !== undefined) {
+    session.sendError(id, -32602, "file is not supported for note patching; provide an exact vault-relative path.");
+    return;
+  }
+  if (typeof p.path !== "string" || p.path.trim() === "") {
+    session.sendError(id, -32602, "A non-empty vault-relative path is required for note patching.");
     return;
   }
 
   await acquireSemaphore();
+  let releaseNoteLock;
   try {
-    await ensureObsidianReady(DEFAULT_READY_TIMEOUT_MS);
-
-    // 1. Resolve relative path
-    const relativePath = await resolveRelativePath(p.file, p.path);
-
-    // 2. Get vault path
     const vaultPath = await getAbsoluteVaultPath();
+    const target = await resolvePatchTarget(vaultPath, p.path);
+    releaseNoteLock = await acquireNotePatchLock(target.absolutePath);
 
-    // 3. Construct absolute path
-    const absoluteFilePath = path.join(vaultPath, relativePath);
+    const original = await fs.promises.readFile(target.absolutePath);
+    if (original.includes(0)) {
+      throw new Error("Patch target appears to be binary; refusing to modify it.");
+    }
+    const originalHash = contentHash(original);
+    const { matchCount, output } = buildPatchedContent(original.toString("utf8"), p);
+    if (matchCount === 0) {
+      sendPatchResponse(id, session, {
+        success: false,
+        status: "not_found",
+        path: target.relativePath,
+        matchCount: 0,
+        message: "No matching occurrences were found; no changes were made."
+      }, true);
+      return;
+    }
+    if (output === original.toString("utf8")) {
+      sendPatchResponse(id, session, {
+        success: false,
+        status: "no_change",
+        path: target.relativePath,
+        matchCount,
+        message: "Matches were found, but the replacement produces no content change."
+      }, true);
+      return;
+    }
 
-    // 4. Run ripgrep to perform search and replace
-    const rgArgs = [
-      "--replace",
-      p.replace,
-      "--passthru",
-      "-N",
-      "--no-line-number"
-    ];
-    if (!p.regex) {
-      rgArgs.push("-F");
+    const current = await fs.promises.readFile(target.absolutePath);
+    if (contentHash(current) !== originalHash) {
+      sendPatchResponse(id, session, {
+        success: false,
+        status: "conflict",
+        path: target.relativePath,
+        message: "The note changed while the patch was being prepared; no changes were written."
+      }, true);
+      return;
     }
-    if (p.caseSensitive) {
-      rgArgs.push("-s");
-    } else {
-      rgArgs.push("-i");
-    }
-    rgArgs.push("--");
-    rgArgs.push(p.search);
-    rgArgs.push(absoluteFilePath);
 
-    const rgResult = await runRgRaw(rgArgs, DEFAULT_TIMEOUT_MS);
-    if (rgResult.code === 0) {
-      await fs.promises.writeFile(absoluteFilePath, rgResult.stdout, "utf8");
-      session.sendResponse(id, {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify({
-              success: true,
-              message: `Successfully replaced occurrences in '${relativePath}'.`,
-              replaced: true,
-              exitCode: rgResult.code
-            }, null, 2)
-          }
-        ],
-        isError: false
-      });
-    } else if (rgResult.code === 1) {
-      session.sendResponse(id, {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify({
-              success: true,
-              message: `No occurrences of '${p.search}' found in '${relativePath}'. No changes made.`,
-              replaced: false,
-              exitCode: rgResult.code
-            }, null, 2)
-          }
-        ],
-        isError: false
-      });
-    } else {
-      throw new Error(`ripgrep failed with exit code ${rgResult.code}: ${rgResult.stderr}`);
+    await writeFileAtomically(target.absolutePath, output, target.mode);
+    const committed = await fs.promises.readFile(target.absolutePath, "utf8");
+    if (committed !== output) {
+      throw new Error("Post-write verification failed; the note does not contain the expected content.");
     }
+
+    sendPatchResponse(id, session, {
+      success: true,
+      status: "applied",
+      path: target.relativePath,
+      matchCount,
+      message: `Applied ${matchCount} replacement${matchCount === 1 ? "" : "s"}.`
+    }, false);
   } catch (error) {
-    session.sendResponse(id, {
-      content: [
-        {
-          type: "text",
-          text: `Failed to perform search and replace: ${error instanceof Error ? error.message : String(error)}`
-        }
-      ],
-      isError: true
-    });
+    sendPatchResponse(id, session, {
+      success: false,
+      status: "failed",
+      message: `Failed to perform search and replace: ${error instanceof Error ? error.message : String(error)}`
+    }, true);
   } finally {
+    if (releaseNoteLock) releaseNoteLock();
     releaseSemaphore();
   }
 }
@@ -1387,6 +1453,9 @@ async function handleToolCall(id, params, session) {
     await ensureObsidianReady(DEFAULT_READY_TIMEOUT_MS);
     const result = await runObsidianCliRaw(cliArgs, timeoutMs);
     const isError = result.timedOut || result.code !== 0;
+    if (result.timedOut) {
+      resetObsidianReady();
+    }
 
     session.sendResponse(id, {
       content: [
@@ -1407,6 +1476,7 @@ async function handleToolCall(id, params, session) {
       isError
     });
   } catch (error) {
+    resetObsidianReady();
     session.sendResponse(id, {
       content: [
         {
@@ -1557,93 +1627,56 @@ function startHttpServer(port) {
       return;
     }
 
+    // Helper to read limited request body to protect against unbounded memory allocation
+    function readBodyWithLimit(maxBytes) {
+      return new Promise((resolve, reject) => {
+        let body = "";
+        let bytesReceived = 0;
+        let tooLarge = false;
+
+        req.on("data", (chunk) => {
+          if (tooLarge) return;
+          bytesReceived += chunk.length;
+          if (bytesReceived > maxBytes) {
+            tooLarge = true;
+            res.writeHead(413, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Payload Too Large" } }));
+            req.destroy();
+            reject(new Error("Payload Too Large"));
+            return;
+          }
+          body += chunk;
+        });
+
+        req.on("end", () => {
+          if (!tooLarge) resolve(body);
+        });
+
+        req.on("error", (err) => {
+          reject(err);
+        });
+      });
+    }
+
     if ((pathname === "/messages" || pathname === "/sse") && req.method === "POST") {
       const sessionId = parsedUrl.searchParams.get("sessionId") || req.headers["mcp-session-id"];
       const session = activeSessions.get(sessionId);
-      if (!session) {
-        // If not in active sessions, try direct sync response
-        let body = "";
-        req.on("data", (chunk) => { body += chunk; });
-        req.on("end", async () => {
-          let message;
-          try {
-            message = JSON.parse(body);
-          } catch {
-            res.writeHead(400, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32700, message: "Parse error" } }));
-            return;
-          }
 
-          let responded = false;
-          const syncSession = {
-            sendResponse(id, result) {
-              if (responded) return;
-              responded = true;
-              res.writeHead(200, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
-            },
-            sendError(id, code, message, data) {
-              if (responded) return;
-              responded = true;
-              const errPayload = { code, message };
-              if (data !== undefined) errPayload.data = data;
-              res.writeHead(200, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ jsonrpc: "2.0", id, error: errPayload }));
-            }
-          };
-
-          try {
-            await handleMessage(message, syncSession);
-          } catch (err) {
-            if (!responded && message && message.id !== undefined) {
-              syncSession.sendError(message.id, -32603, "Internal error", {
-                message: err instanceof Error ? err.message : String(err)
-              });
-            }
-          }
-        });
+      let body;
+      try {
+        body = await readBodyWithLimit(MAX_HTTP_BODY_BYTES);
+      } catch {
         return;
       }
 
-      let body = "";
-      req.on("data", (chunk) => { body += chunk; });
-      req.on("end", async () => {
+      if (!session) {
+        // If not in active sessions, try direct sync response
         let message;
         try {
           message = JSON.parse(body);
-        } catch (err) {
-          res.writeHead(400, { "Content-Type": "text/plain" });
-          res.end("Invalid JSON");
-          return;
-        }
-
-        res.writeHead(202, { "Content-Type": "text/plain" });
-        res.end("Accepted");
-
-        try {
-          await handleMessage(message, session);
-        } catch (err) {
-          if (message && message.id !== undefined) {
-            session.sendError(message.id, -32603, "Internal error", {
-              message: err instanceof Error ? err.message : String(err)
-            });
-          }
-        }
-      });
-      return;
-    }
-
-    // --- Streamable HTTP Sync Transport (/mcp or /) ---
-    if ((pathname === "/mcp" || pathname === "/") && req.method === "POST") {
-      let body = "";
-      req.on("data", (chunk) => { body += chunk; });
-      req.on("end", async () => {
-        let message;
-        try {
-          message = JSON.parse(body);
-        } catch (err) {
+        } catch {
           res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32700, message: "Parse error" } }));
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }));
           return;
         }
 
@@ -1674,7 +1707,78 @@ function startHttpServer(port) {
             });
           }
         }
-      });
+        return;
+      }
+
+      let message;
+      try {
+        message = JSON.parse(body);
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        res.end("Invalid JSON");
+        return;
+      }
+
+      res.writeHead(202, { "Content-Type": "text/plain" });
+      res.end("Accepted");
+
+      try {
+        await handleMessage(message, session);
+      } catch (err) {
+        if (message && message.id !== undefined) {
+          session.sendError(message.id, -32603, "Internal error", {
+            message: err instanceof Error ? err.message : String(err)
+          });
+        }
+      }
+      return;
+    }
+
+    // --- Streamable HTTP Sync Transport (/mcp or /) ---
+    if ((pathname === "/mcp" || pathname === "/") && req.method === "POST") {
+      let body;
+      try {
+        body = await readBodyWithLimit(MAX_HTTP_BODY_BYTES);
+      } catch {
+        return;
+      }
+
+      let message;
+      try {
+        message = JSON.parse(body);
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }));
+        return;
+      }
+
+      let responded = false;
+      const syncSession = {
+        sendResponse(id, result) {
+          if (responded) return;
+          responded = true;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+        },
+        sendError(id, code, message, data) {
+          if (responded) return;
+          responded = true;
+          const errPayload = { code, message };
+          if (data !== undefined) errPayload.data = data;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id, error: errPayload }));
+        }
+      };
+
+      try {
+        await handleMessage(message, syncSession);
+      } catch (err) {
+        if (!responded && message && message.id !== undefined) {
+          syncSession.sendError(message.id, -32603, "Internal error", {
+            message: err instanceof Error ? err.message : String(err)
+          });
+        }
+      }
       return;
     }
 
@@ -1691,23 +1795,37 @@ function startHttpServer(port) {
 // Stdin wiring & entrypoint
 // ---------------------------------------------------------------------------
 
-const args = process.argv.slice(2);
-const portIndex = args.indexOf("--port") !== -1 ? args.indexOf("--port") : args.indexOf("-p");
-let port = process.env.PORT;
+if (require.main === module) {
+  const args = process.argv.slice(2);
+  const portIndex = args.indexOf("--port") !== -1 ? args.indexOf("--port") : args.indexOf("-p");
+  let port = process.env.PORT;
 
-if (portIndex !== -1 && args[portIndex + 1]) {
-  port = args[portIndex + 1];
+  if (portIndex !== -1 && args[portIndex + 1]) {
+    port = args[portIndex + 1];
+  }
+
+  if (port) {
+    startHttpServer(parseInt(port, 10));
+  } else {
+    process.stdin.on("data", (chunk) => {
+      inputBuffer = Buffer.concat([inputBuffer, chunk]);
+      maybeProcessInput();
+    });
+
+    process.stdin.on("end", () => {
+      process.exit(0);
+    });
+  }
 }
 
-if (port) {
-  startHttpServer(parseInt(port, 10));
-} else {
-  process.stdin.on("data", (chunk) => {
-    inputBuffer = Buffer.concat([inputBuffer, chunk]);
-    maybeProcessInput();
-  });
-
-  process.stdin.on("end", () => {
-    process.exit(0);
-  });
-}
+module.exports = {
+  acquireNotePatchLock,
+  buildPatchedContent,
+  ensureObsidianReady,
+  getCliCandidates,
+  handleDeleteFolder,
+  isPathInside,
+  resetObsidianReady,
+  resolvePatchTarget,
+  writeFileAtomically
+};

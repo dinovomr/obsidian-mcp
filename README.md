@@ -9,9 +9,9 @@ A high-performance Model Context Protocol (MCP) server that exposes the Obsidian
 - **Dual Transport Modes**: Supports both standard input/output (**stdio**) and **HTTP / SSE** (Streamable HTTP & standard Server-Sent Events).
 - **23+ Specialized Tools**: Direct support for files, folders, notes, search, daily notes, tags, links, backlinks, properties (frontmatter), tasks, outlines, word count, templates, and vault metadata.
 - **Native CLI Escape Hatch**: Run any arbitrary Obsidian CLI command via `obsidian_cli`.
-- **Fast Search & Replace**: High-speed in-note search and replace powered by `ripgrep` (`rg`).
+- **Safe Search & Replace**: Atomic, verified in-note search and replace with conflict detection.
 - **Safe Directory Operations**: Safe recursive folder deletion tool (`obsidian_delete_folder`) strictly bounded to the vault root.
-- **Auto-Discovery & Binary Resolution**: Automatic path detection for Obsidian CLI and ripgrep across macOS, Linux, and Windows.
+- **Auto-Discovery**: Automatic Obsidian CLI path detection across macOS, Linux, and Windows.
 - **Vault Pinning**: Pin a specific Obsidian vault globally or target vaults per operation.
 - **Concurrency & Reliability**: Built-in semaphore (4 concurrent executions) and automatic readiness probing (`ensureObsidianReady`).
 
@@ -25,7 +25,6 @@ A high-performance Model Context Protocol (MCP) server that exposes the Obsidian
    - Open Obsidian.
    - Navigate to **Settings** > **General** > **Command-line interface**.
    - Enable the CLI toggle.
-4. **ripgrep (`rg`)** *(Optional, recommended)*: Required for the `obsidian_search_and_replace` tool.
 
 ---
 
@@ -105,9 +104,10 @@ If `OBSIDIAN_CLI_COMMAND` is set, it is always prioritized first. Otherwise, the
 - **macOS / Linux**:
   1. `obsidian` (in `PATH`)
   2. `obsidian-cli` (in `PATH`)
-  3. `/usr/local/bin/obsidian` & `/usr/local/bin/obsidian-cli`
-  4. `/opt/homebrew/bin/obsidian` & `/opt/homebrew/bin/obsidian-cli`
-  5. `/Applications/Obsidian.app/Contents/MacOS/Obsidian` (Official macOS binary fallback)
+  3. `~/.local/bin/obsidian` (User-level binary path)
+  4. `/usr/local/bin/obsidian` & `/usr/local/bin/obsidian-cli`
+  5. `/opt/homebrew/bin/obsidian` & `/opt/homebrew/bin/obsidian-cli`
+  6. `/Applications/Obsidian.app/Contents/MacOS/Obsidian` (Official macOS binary fallback)
 - **Windows**:
   1. `obsidian`, `obsidian.cmd`, `obsidian.exe`, `obsidian.com`, `Obsidian.com`
 
@@ -219,8 +219,8 @@ In your MCP settings configuration (`mcpSettings.json` or `.vscode/mcp.json`):
   - Arguments: `query` (string, required), `path` (string), `limit` (integer), `total` (boolean), `case` (boolean), `format` (`"text"` \| `"json"`).
 - **`obsidian_search_context`**: Search vault and return matching snippets with context lines.
   - Arguments: `query` (string, required), `path` (string), `limit` (integer), `case` (boolean), `format` (`"text"` \| `"json"`).
-- **`obsidian_search_and_replace`**: Fast search and replace within a note using ripgrep.
-  - Arguments: `search` (string, required), `replace` (string, required), `file` (string), `path` (string), `regex` (boolean), `caseSensitive` (boolean).
+- **`obsidian_search_and_replace`**: Atomically search and replace text in one note. It requires an exact vault-relative `path`; ambiguous `file` targeting and active-note fallback are intentionally not supported for writes. The result includes `status` (`applied`, `not_found`, `no_change`, `conflict`, or `failed`) and `matchCount` when applicable.
+  - Arguments: `search` (string, required), `replace` (string, required), `path` (string, required), `regex` (boolean), `caseSensitive` (boolean).
 
 ### 3. Daily Notes
 - **`obsidian_daily_read`**: Read today's daily note content.
@@ -285,8 +285,8 @@ In your MCP settings configuration (`mcpSettings.json` or `.vscode/mcp.json`):
    - If using custom binary installations or non-standard PATHs, set `OBSIDIAN_CLI_COMMAND` to the full executable path.
 2. **Obsidian launch delays / timeouts**:
    - The server probes Obsidian readiness using `obsidian version` with a 45-second timeout window. Ensure Obsidian is allowed to launch on your OS without blocking prompts.
-3. **`obsidian_search_and_replace` fails**:
-   - Ensure `ripgrep` (`rg`) is installed on your system and accessible via PATH or standard binary paths (`/opt/homebrew/bin/rg`, `/usr/local/bin/rg`, etc.).
+3. **`obsidian_search_and_replace` returns `conflict`**:
+   - The note changed while the patch was being prepared. Read the note again and retry against the latest content.
 
 ---
 
