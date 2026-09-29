@@ -4,19 +4,69 @@ const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
 const { spawn } = require("child_process");
+const { performance } = require("perf_hooks");
 
 const SERVER_NAME = "obsidian-cli-mcp";
-const SERVER_VERSION = "0.3.0";
+const SERVER_VERSION = "0.4.0";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2024-11-05","2024-10-07","2025-11-25","2025-06-18","2025-03-26"];
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const MAX_HTTP_BODY_BYTES = 10 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30000;
 const DEFAULT_READY_TIMEOUT_MS = 45000;
-const READY_POLL_INTERVAL_MS = 1500;
 const MAX_CONCURRENT_CALLS = 4;
 const DEFAULT_VAULT_PATH = "";
-const FIXED_VAULT_PATH = (process.env.OBSIDIAN_VAULT_PATH || process.env.OBSIDIAN_VAULT || DEFAULT_VAULT_PATH).trim();
-const CLI_COMMAND_OVERRIDE = (process.env.OBSIDIAN_CLI_COMMAND || "").trim();
+let FIXED_VAULT_PATH = (process.env.OBSIDIAN_VAULT_PATH || process.env.OBSIDIAN_VAULT || DEFAULT_VAULT_PATH).trim();
+let CLI_COMMAND_OVERRIDE = (process.env.OBSIDIAN_CLI_COMMAND || "").trim();
+
+// ---- Two-phase request budgets: queue wait + guaranteed execution ----------
+// A request's total lifetime is bounded by queueBudgetMs (time allowed to
+// wait for a semaphore slot) plus, once admitted, readyBudgetMs + execBudgetMs
+// + cleanupReserveMs — capped overall by maxTotalBudgetMs regardless of how
+// long the queue wait was, so an admitted request always gets its full budget.
+let BUDGETS = {
+  queueBudgetMs: Number(process.env.OBSIDIAN_MCP_QUEUE_TIMEOUT_MS) || 20000,
+  readyBudgetMs: Number(process.env.OBSIDIAN_MCP_READY_TIMEOUT_MS) || DEFAULT_READY_TIMEOUT_MS,
+  defaultExecBudgetMs: DEFAULT_TIMEOUT_MS,
+  cleanupReserveMs: 3000,
+  maxTotalBudgetMs: 180000,
+  maxQueue: Number(process.env.OBSIDIAN_MCP_MAX_QUEUE) || 16
+};
+
+let TIMINGS = {
+  termGraceMs: 3000,
+  killWaitMs: 2000,
+  streamDrainMs: 500,
+  readyTtlMs: 60000,
+  readyBackoffMaxMs: 15000,
+  heartbeatIntervalMs: 5000,
+  shutdownGraceMs: 5000
+};
+
+const MAX_UNCONFIRMED_CHILDREN = 2;
+
+const LOG_LEVEL = (process.env.OBSIDIAN_MCP_LOG || "off").toLowerCase(); // "info" | "debug" | "off"
+const LOG_FIELD_ALLOWLIST = [
+  "reqKey", "tool", "phase", "queueWaitMs", "execMs", "totalMs", "active",
+  "queued", "pid", "exitCode", "signal", "reason", "cleanup", "cleanupReason",
+  "classification", "transport", "sessionKey", "status"
+];
+
+function logEvent(event, fields = {}) {
+  if (LOG_LEVEL === "off") return;
+  const line = { ts: new Date().toISOString(), event };
+  for (const key of LOG_FIELD_ALLOWLIST) {
+    if (fields[key] !== undefined) line[key] = fields[key];
+  }
+  process.stderr.write(`${JSON.stringify(line)}\n`);
+}
+
+class RequestAbortedError extends Error {
+  constructor(reason) {
+    super(`Request aborted: ${reason}`);
+    this.name = "RequestAbortedError";
+    this.reason = reason; // "queue_timeout" | "deadline" | "cancelled" | "overloaded"
+  }
+}
 
 let inputBuffer = Buffer.alloc(0);
 let resolvedCliCommand = null;
@@ -24,25 +74,149 @@ let inputTransport = null;
 let activeCalls = 0;
 const callQueue = [];
 const notePatchLocks = new Map();
+const activeRequests = new Map();
 
-function acquireSemaphore() {
-  return new Promise((resolve) => {
+function __getQueueStateForTests() {
+  return { activeCalls, queueLength: callQueue.length };
+}
+
+function __configureForTests(overrides = {}) {
+  if (overrides.timings) Object.assign(TIMINGS, overrides.timings);
+  if (overrides.budgets) Object.assign(BUDGETS, overrides.budgets);
+  if (overrides.cliCommand !== undefined) CLI_COMMAND_OVERRIDE = overrides.cliCommand;
+  if (overrides.vaultPath !== undefined) FIXED_VAULT_PATH = overrides.vaultPath;
+  resolvedCliCommand = null;
+  resolvedPathCache.clear();
+  classificationCache.clear();
+  unconfirmedChildren.clear();
+  resetObsidianReady();
+  readiness.failures = 0;
+  readiness.nextProbeAt = 0;
+  readiness.probePromise = null;
+}
+
+function createRequestContext({ sessionKey, id, toolName, execBudgetMs }) {
+  const acceptedAt = performance.now();
+  const controller = new AbortController();
+  return {
+    key: `${sessionKey}:${JSON.stringify(id)}`,
+    sessionKey,
+    id,
+    toolName,
+    execBudgetMs,
+    acceptedAt,
+    admittedAt: null,
+    queueDeadline: acceptedAt + BUDGETS.queueBudgetMs,
+    deadline: null,
+    controller,
+    signal: controller.signal,
+    phase: "queued",
+    child: null,
+    held: false,
+    committed: false,
+    settled: false,
+    lastProgress: 0
+  };
+}
+
+function setPhase(ctx, phase) {
+  ctx.phase = phase;
+}
+
+function remaining(ctx) {
+  const deadline = ctx.phase === "queued" ? ctx.queueDeadline : ctx.deadline;
+  if (deadline === null || deadline === undefined) return Infinity;
+  return deadline - performance.now();
+}
+
+function assertLive(ctx) {
+  if (ctx.controller.signal.aborted) {
+    throw new RequestAbortedError(ctx.controller.signal.reason || "cancelled");
+  }
+  if (ctx.phase === "queued") {
+    if (performance.now() >= ctx.queueDeadline) throw new RequestAbortedError("queue_timeout");
+  } else if (ctx.deadline !== null && performance.now() >= ctx.deadline) {
+    throw new RequestAbortedError("deadline");
+  }
+}
+
+function admitForExecution(ctx) {
+  ctx.phase = "readiness";
+  ctx.admittedAt = performance.now();
+  const execBudget = ctx.execBudgetMs || BUDGETS.defaultExecBudgetMs;
+  const naturalDeadline = ctx.admittedAt + BUDGETS.readyBudgetMs + execBudget + BUDGETS.cleanupReserveMs;
+  const cappedDeadline = ctx.admittedAt + BUDGETS.maxTotalBudgetMs;
+  ctx.deadline = Math.min(naturalDeadline, cappedDeadline);
+}
+
+function acquireSemaphore(ctx) {
+  return new Promise((resolve, reject) => {
     if (activeCalls < MAX_CONCURRENT_CALLS) {
       activeCalls += 1;
+      ctx.held = true;
+      admitForExecution(ctx);
       resolve();
-    } else {
-      callQueue.push(resolve);
+      return;
     }
+
+    if (callQueue.length >= BUDGETS.maxQueue) {
+      reject(new RequestAbortedError("overloaded"));
+      return;
+    }
+
+    const entry = { ctx, resolve, reject, timer: null, onAbort: null };
+
+    function removeFromQueue() {
+      const idx = callQueue.indexOf(entry);
+      if (idx !== -1) callQueue.splice(idx, 1);
+    }
+
+    function settleEntry(fn, value) {
+      clearTimeout(entry.timer);
+      ctx.controller.signal.removeEventListener("abort", entry.onAbort);
+      removeFromQueue();
+      fn(value);
+    }
+
+    entry.timer = setTimeout(() => {
+      settleEntry(reject, new RequestAbortedError("queue_timeout"));
+    }, Math.max(0, ctx.queueDeadline - performance.now()));
+
+    entry.onAbort = () => {
+      settleEntry(reject, new RequestAbortedError(ctx.controller.signal.reason || "cancelled"));
+    };
+    ctx.controller.signal.addEventListener("abort", entry.onAbort);
+
+    entry.grant = () => settleEntry(resolve, undefined);
+    entry.reject = (err) => settleEntry(reject, err);
+
+    callQueue.push(entry);
   });
 }
 
-function releaseSemaphore() {
-  const next = callQueue.shift();
-  if (next) {
-    next();
-  } else {
-    activeCalls -= 1;
+function releaseSemaphore(ctx) {
+  if (!ctx || !ctx.held) return; // never actually acquired a slot — nothing to hand off
+  ctx.held = false;
+
+  while (callQueue.length > 0) {
+    const entry = callQueue.shift();
+    clearTimeout(entry.timer);
+    entry.ctx.controller.signal.removeEventListener("abort", entry.onAbort);
+    if (entry.ctx.controller.signal.aborted || performance.now() >= entry.ctx.queueDeadline) {
+      entry.reject(new RequestAbortedError(
+        entry.ctx.controller.signal.aborted
+          ? (entry.ctx.controller.signal.reason || "cancelled")
+          : "queue_timeout"
+      ));
+      continue;
+    }
+    entry.ctx.held = true;
+    admitForExecution(entry.ctx);
+    entry.grant();
+    return;
   }
+
+  activeCalls = Math.max(0, activeCalls - 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -955,53 +1129,293 @@ function trimOutput(text) {
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
-function spawnOnce(command, args, timeoutMs, useShell = false) {
+// ---------------------------------------------------------------------------
+// Subprocess classification (R6-R, Option A).
+//
+// Obsidian's own Electron app binary ("Obsidian"/"Obsidian.exe") is presumed
+// to be under the desktop app's supervision: it must never be signalled by
+// this server, even when it stops responding, because doing so could kill
+// the user's actual running Obsidian window. Every other executable —
+// including the separate, legitimately native "obsidian-cli" binary that
+// also happens to resolve inside the same .app bundle on macOS — is safe to
+// signal like any ordinary owned child process, provided it is a real native
+// binary and not a script.
+//
+// Both "Obsidian" and "obsidian-cli" are universal (fat) Mach-O binaries with
+// identical magic bytes on macOS, so classification cannot rely on the binary
+// format alone; it keys on basename first.
+// ---------------------------------------------------------------------------
+
+const APP_BACKED_BASENAMES = new Set(["obsidian", "obsidian.exe"]);
+const SCRIPT_EXTENSIONS = new Set([".sh", ".cmd", ".bat", ".ps1"]);
+const MACHO_MAGICS = new Set([
+  0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, // thin 32/64-bit, both byte orders
+  0xcafebabe, 0xbebafeca, 0xcafebabf, 0xbfbafeca  // fat/universal 32/64-bit, both byte orders
+]);
+
+const resolvedPathCache = new Map(); // raw command string -> resolved realpath | null
+const classificationCache = new Map(); // resolved realpath -> "app_backed" | "safe_native" | "unknown"
+const unconfirmedChildren = new Set(); // child processes that never confirmed exit after cleanup
+
+function readMagicUInt32BE(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buf = Buffer.alloc(4);
+    if (fs.readSync(fd, buf, 0, 4, 0) < 4) return null;
+    return buf.readUInt32BE(0);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
+  }
+}
+
+function looksLikeScript(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buf = Buffer.alloc(2);
+    return fs.readSync(fd, buf, 0, 2, 0) === 2 && buf[0] === 0x23 && buf[1] === 0x21; // "#!"
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
+  }
+}
+
+function classifyExecutable(resolvedPath) {
+  const cached = classificationCache.get(resolvedPath);
+  if (cached) return cached;
+
+  let classification;
+  const basename = path.basename(resolvedPath).toLowerCase();
+  if (APP_BACKED_BASENAMES.has(basename)) {
+    classification = "app_backed";
+  } else if (SCRIPT_EXTENSIONS.has(path.extname(resolvedPath).toLowerCase()) || looksLikeScript(resolvedPath)) {
+    classification = "unknown";
+  } else {
+    const magic = readMagicUInt32BE(resolvedPath);
+    classification = magic !== null && MACHO_MAGICS.has(magic) ? "safe_native" : "unknown";
+  }
+
+  classificationCache.set(resolvedPath, classification);
+  return classification;
+}
+
+async function resolveExecutablePath(command) {
+  if (resolvedPathCache.has(command)) return resolvedPathCache.get(command);
+
+  let resolved = null;
+  try {
+    if (path.isAbsolute(command) || command.includes(path.sep)) {
+      resolved = await fs.promises.realpath(command);
+    } else {
+      const pathDirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+      const extensions = process.platform === "win32"
+        ? (process.env.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";")
+        : [""];
+      for (const dir of pathDirs) {
+        for (const ext of extensions) {
+          const candidate = path.join(dir, command + ext);
+          try {
+            await fs.promises.access(candidate, fs.constants.X_OK);
+            resolved = await fs.promises.realpath(candidate);
+            break;
+          } catch {
+            continue;
+          }
+        }
+        if (resolved) break;
+      }
+    }
+  } catch {
+    resolved = null;
+  }
+
+  resolvedPathCache.set(command, resolved);
+  return resolved;
+}
+
+// ---------------------------------------------------------------------------
+// Bounded subprocess completion (Stage 2).
+//
+// spawnOnce never leaves a request or a semaphore slot waiting on a process
+// forever: once the execution budget or cancellation fires, it drives the
+// child through a bounded SIGTERM -> SIGKILL -> give-up sequence (for
+// classification "safe_native"), or — for "app_backed"/"unknown" children,
+// which are presumed to be under Obsidian's own supervision — it settles the
+// request without ever signalling the child, fail-closed. A small cap on
+// concurrently unconfirmed children prevents that fail-closed path itself
+// from becoming an unbounded resource leak.
+// ---------------------------------------------------------------------------
+
+async function spawnOnce(command, args, ctx) {
+  if (unconfirmedChildren.size >= MAX_UNCONFIRMED_CHILDREN) {
+    const error = new Error("cleanup_degraded");
+    error.cleanupDegraded = true;
+    throw error;
+  }
+
+  const resolvedPath = await resolveExecutablePath(command);
+  const classification = resolvedPath ? classifyExecutable(resolvedPath) : "unknown";
+
   return new Promise((resolve, reject) => {
-    // Windows command shims (.cmd/.bat) need a shell to execute.
-    // Native executables (.exe, or commands on macOS/Linux) should NOT use a shell,
-    // protecting against command injection or metacharacter distortion in user args.
     const isWindowsBatch = process.platform === "win32" && (
       command.toLowerCase().endsWith(".cmd") || command.toLowerCase().endsWith(".bat")
     );
-    const child = spawn(command, args, {
-      shell: isWindowsBatch && useShell,
-      windowsHide: true
-    });
 
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill();
-    }, timeoutMs);
-
-    child.stdout.on("data", (data) => {
-      stdout += data.toString("utf8");
-    });
-
-    child.stderr.on("data", (data) => {
-      stderr += data.toString("utf8");
-    });
-
-    child.on("error", (error) => {
-      clearTimeout(timer);
+    let child;
+    try {
+      child = spawn(command, args, { shell: isWindowsBatch, windowsHide: true });
+    } catch (error) {
       reject(error);
-    });
+      return;
+    }
+    ctx.child = child;
+    child.stdout.on("error", () => {});
+    child.stderr.on("error", () => {});
 
-    child.on("close", (code, signal) => {
-      clearTimeout(timer);
+    let settled = false;
+    let cleanupStarted = false;
+    let timedOut = false;
+    let cancelled = false;
+    let closeArrived = false;
+    const startedAt = performance.now();
+
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
+
+    let execTimer = null;
+    let termTimer = null;
+    let killTimer = null;
+    let drainTimer = null;
+    let onAbort = null;
+
+    function clearTimers() {
+      clearTimeout(execTimer);
+      clearTimeout(termTimer);
+      clearTimeout(killTimer);
+      clearTimeout(drainTimer);
+    }
+
+    function settle(result) {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      if (onAbort) ctx.signal.removeEventListener("abort", onAbort);
       resolve({
         command,
         args,
-        code: code ?? -1,
-        signal,
+        code: result.code ?? -1,
+        signal: result.signal ?? null,
         timedOut,
-        stdout,
-        stderr
+        cancelled,
+        classification,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        stdoutTruncated,
+        stderrTruncated,
+        cleanup: result.cleanup,
+        cleanupReason: result.cleanupReason,
+        durationMs: performance.now() - startedAt
       });
+    }
+
+    child.stdout.on("data", (data) => {
+      if (settled || stdoutBytes >= MAX_OUTPUT_BYTES) { stdoutTruncated = stdoutTruncated || !settled; return; }
+      const room = MAX_OUTPUT_BYTES - stdoutBytes;
+      const chunk = data.length > room ? data.subarray(0, room) : data;
+      stdoutChunks.push(chunk);
+      stdoutBytes += chunk.length;
+      if (data.length > room) stdoutTruncated = true;
     });
+
+    child.stderr.on("data", (data) => {
+      if (settled || stderrBytes >= MAX_OUTPUT_BYTES) { stderrTruncated = stderrTruncated || !settled; return; }
+      const room = MAX_OUTPUT_BYTES - stderrBytes;
+      const chunk = data.length > room ? data.subarray(0, room) : data;
+      stderrChunks.push(chunk);
+      stderrBytes += chunk.length;
+      if (data.length > room) stderrTruncated = true;
+    });
+
+    child.on("error", (error) => {
+      if (settled) return;
+      if (error && error.code === "ENOENT" && !cleanupStarted) {
+        settled = true;
+        clearTimers();
+        if (onAbort) ctx.signal.removeEventListener("abort", onAbort);
+        reject(error);
+        return;
+      }
+      settle({ code: -1, cleanup: "confirmed", cleanupReason: "spawn_error" });
+    });
+
+    child.on("exit", (code, signal) => {
+      drainTimer = setTimeout(() => {
+        if (!closeArrived && !settled) {
+          settle({ code, signal, cleanup: "unconfirmed", cleanupReason: "stream_open_after_exit" });
+        }
+      }, TIMINGS.streamDrainMs);
+    });
+
+    child.on("close", (code, signal) => {
+      closeArrived = true;
+      clearTimeout(drainTimer);
+      settle({ code, signal, cleanup: "confirmed" });
+    });
+
+    function beginCleanup(reason) {
+      if (cleanupStarted || settled) return;
+      cleanupStarted = true;
+      clearTimeout(execTimer);
+
+      if (classification !== "safe_native") {
+        // app_backed / unknown: never signal — fail closed and let the child
+        // outlive this request. Track it so a run of stuck children degrades
+        // the server explicitly rather than leaking without limit.
+        unconfirmedChildren.add(child);
+        child.once("exit", () => unconfirmedChildren.delete(child));
+        settle({ code: null, signal: null, cleanup: "unconfirmed_unsignaled", cleanupReason: reason });
+        return;
+      }
+
+      try { child.kill("SIGTERM"); } catch { /* already exited */ }
+      termTimer = setTimeout(() => {
+        if (settled) return;
+        try { child.kill("SIGKILL"); } catch { /* already exited */ }
+        killTimer = setTimeout(() => {
+          if (settled) return;
+          unconfirmedChildren.add(child);
+          child.once("exit", () => unconfirmedChildren.delete(child));
+          settle({ code: null, signal: null, cleanup: "unconfirmed", cleanupReason: reason });
+        }, TIMINGS.killWaitMs);
+      }, TIMINGS.termGraceMs);
+    }
+
+    const execBudgetMs = ctx.execBudgetMs || BUDGETS.defaultExecBudgetMs;
+    execTimer = setTimeout(() => {
+      timedOut = true;
+      beginCleanup("timeout");
+    }, execBudgetMs);
+
+    if (ctx.signal) {
+      onAbort = () => {
+        cancelled = true;
+        beginCleanup(ctx.signal.reason || "cancelled");
+      };
+      if (ctx.signal.aborted) onAbort();
+      else ctx.signal.addEventListener("abort", onAbort, { once: true });
+    }
   });
 }
 
@@ -1034,14 +1448,14 @@ function getCliCandidates() {
   return [...new Set(candidates)];
 }
 
-async function runObsidianCliRaw(args, timeoutMs) {
+async function runObsidianCliRaw(args, ctx) {
   const candidates = resolvedCliCommand
     ? [resolvedCliCommand]
     : getCliCandidates();
 
   for (const command of candidates) {
     try {
-      const result = await spawnOnce(command, args, timeoutMs, true);
+      const result = await spawnOnce(command, args, ctx);
       resolvedCliCommand = command;
       return result;
     } catch (error) {
@@ -1061,67 +1475,168 @@ async function runObsidianCliRaw(args, timeoutMs) {
   );
 }
 
-let isObsidianReady = false;
+// ---------------------------------------------------------------------------
+// Coordinated, vault-specific readiness (Stage 4).
+//
+// All callers share a single in-flight probe instead of racing independent
+// probe loops. The probe runs against its own budget/AbortController so that
+// one waiter cancelling or hitting its own deadline can never break readiness
+// for other, still-live waiters — each waiter only races its own ctx against
+// the shared probe promise. `vault info=path` is used (rather than the
+// unscoped `version` command) because it is non-mutating and, unlike
+// `version`, verifies the specific pinned vault is actually responsive.
+// ---------------------------------------------------------------------------
+
+const readiness = {
+  state: "unknown", // "unknown" | "probing" | "ready" | "failed"
+  probePromise: null,
+  readyAt: 0,
+  vaultPath: null,
+  failures: 0,
+  nextProbeAt: 0
+};
 
 function resetObsidianReady() {
-  isObsidianReady = false;
+  readiness.state = "unknown";
+  readiness.readyAt = 0;
+  readiness.vaultPath = null;
 }
 
-async function ensureObsidianReady(readyTimeoutMs) {
-  if (isObsidianReady) {
-    return;
-  }
+function isReadinessCacheValid() {
+  return readiness.state === "ready" && (performance.now() - readiness.readyAt) < TIMINGS.readyTtlMs;
+}
 
-  const startedAt = Date.now();
-  let lastProbe = null;
+function raceAgainstDeadline(promise, ctx) {
+  return new Promise((resolve, reject) => {
+    let done = false;
 
-  while (Date.now() - startedAt < readyTimeoutMs) {
-    // `version` is non-destructive and also triggers launch when Obsidian is not running.
-    const probe = await runObsidianCliRaw(["version"], 10000);
-    lastProbe = probe;
-    if (!probe.timedOut && probe.code === 0) {
-      isObsidianReady = true;
-      return;
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      cleanup();
+      reject(new RequestAbortedError(ctx.signal.reason || "cancelled"));
+    };
+
+    const remainingMs = remaining(ctx);
+    const timer = Number.isFinite(remainingMs)
+      ? setTimeout(() => {
+          if (done) return;
+          done = true;
+          cleanup();
+          reject(new RequestAbortedError(ctx.phase === "queued" ? "queue_timeout" : "deadline"));
+        }, Math.max(0, remainingMs))
+      : null;
+
+    function cleanup() {
+      clearTimeout(timer);
+      ctx.signal.removeEventListener("abort", onAbort);
     }
 
-    await sleep(READY_POLL_INTERVAL_MS);
-  }
-
-  if (lastProbe) {
-    throw new Error(
-      `Obsidian did not become ready within ${readyTimeoutMs}ms. ` +
-      `Last probe exitCode=${lastProbe.code}, timedOut=${lastProbe.timedOut}.`
+    ctx.signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { if (!done) { done = true; cleanup(); resolve(value); } },
+      (error) => { if (!done) { done = true; cleanup(); reject(error); } }
     );
-  }
-
-  throw new Error(`Obsidian did not become ready within ${readyTimeoutMs}ms.`);
+  });
 }
 
-async function getAbsoluteVaultPath() {
+async function probeReadinessOnce(probeCtx) {
+  const args = applyFixedVaultArgs(["vault", "info=path"]);
+  const result = await runObsidianCliRaw(args, probeCtx);
+  if (result.timedOut || result.code !== 0) return { ok: false, result };
+
+  const stdoutPath = result.stdout.trim();
+  if (!stdoutPath) return { ok: false, result };
+
+  if (FIXED_VAULT_PATH) {
+    const matches = path.isAbsolute(FIXED_VAULT_PATH)
+      ? path.resolve(stdoutPath) === path.resolve(FIXED_VAULT_PATH)
+      : path.basename(stdoutPath) === FIXED_VAULT_PATH;
+    if (!matches) return { ok: false, result };
+  }
+
+  return { ok: true, vaultPath: stdoutPath };
+}
+
+function startReadinessProbe() {
+  // The probe has its own controller/budget so a waiter's cancellation or
+  // deadline can never abort it out from under other, still-live waiters.
+  const probeController = new AbortController();
+  const probeCtx = {
+    execBudgetMs: 10000,
+    signal: probeController.signal,
+    phase: "executing",
+    deadline: performance.now() + BUDGETS.readyBudgetMs
+  };
+
+  readiness.state = "probing";
+
+  return (async () => {
+    const probeDeadline = probeCtx.deadline;
+    while (true) {
+      if (performance.now() >= probeDeadline) {
+        throw new Error(`Obsidian did not become ready within ${BUDGETS.readyBudgetMs}ms.`);
+      }
+      if (performance.now() < readiness.nextProbeAt) {
+        await sleep(Math.min(readiness.nextProbeAt - performance.now(), probeDeadline - performance.now()));
+        continue;
+      }
+
+      const outcome = await probeReadinessOnce(probeCtx);
+      if (outcome.ok) {
+        readiness.state = "ready";
+        readiness.readyAt = performance.now();
+        readiness.vaultPath = outcome.vaultPath;
+        readiness.failures = 0;
+        return;
+      }
+
+      readiness.failures += 1;
+      readiness.nextProbeAt = performance.now() + Math.min(1000 * (2 ** readiness.failures), TIMINGS.readyBackoffMaxMs);
+    }
+  })()
+    .catch((error) => {
+      readiness.state = "failed";
+      throw error;
+    })
+    .finally(() => {
+      readiness.probePromise = null;
+    });
+}
+
+async function ensureObsidianReady(ctx) {
+  if (isReadinessCacheValid()) return;
+
+  if (!readiness.probePromise) {
+    readiness.probePromise = startReadinessProbe();
+  }
+
+  await raceAgainstDeadline(readiness.probePromise, ctx);
+}
+
+async function getAbsoluteVaultPath(ctx) {
   if (FIXED_VAULT_PATH && path.isAbsolute(FIXED_VAULT_PATH)) {
     return FIXED_VAULT_PATH;
   }
-  const vaultResult = await runObsidianCliRaw(applyFixedVaultArgs(["vault", "info=path"]), DEFAULT_TIMEOUT_MS);
-  if (vaultResult.code !== 0 || vaultResult.timedOut) {
-    throw new Error(`Failed to get vault path: ${vaultResult.stderr}`);
-  }
-  const vaultPath = vaultResult.stdout.trim();
-  if (!vaultPath) {
-    throw new Error("Vault path is empty or could not be determined.");
-  }
-  return vaultPath;
+  await ensureObsidianReady(ctx);
+  if (readiness.vaultPath) return readiness.vaultPath;
+  throw new Error("Vault path is empty or could not be determined.");
 }
 
 const stdioSession = {
+  sessionKey: "stdio",
   sendResponse(id, result) {
     sendResponse(id, result);
   },
   sendError(id, code, message, data) {
     sendError(id, code, message, data);
+  },
+  sendNotification(params) {
+    writeMessage({ jsonrpc: "2.0", method: "notifications/progress", params });
   }
 };
 
-async function handleDeleteFolder(id, p, session) {
+async function handleDeleteFolder(id, p, session, ctx) {
   if (typeof p.path !== "string" || p.path.trim() === "") {
     session.sendError(id, -32602, "Missing required parameter: path");
     return;
@@ -1132,9 +1647,8 @@ async function handleDeleteFolder(id, p, session) {
     return;
   }
 
-  await acquireSemaphore();
   try {
-    const vaultPath = await getAbsoluteVaultPath();
+    const vaultPath = await getAbsoluteVaultPath(ctx);
     const canonicalVaultPath = await fs.promises.realpath(vaultPath);
     const requestedPath = path.resolve(canonicalVaultPath, p.path);
 
@@ -1184,8 +1698,6 @@ async function handleDeleteFolder(id, p, session) {
       ],
       isError: true
     });
-  } finally {
-    releaseSemaphore();
   }
 }
 
@@ -1298,7 +1810,7 @@ function sendPatchResponse(id, session, result, isError) {
   });
 }
 
-async function handleSearchAndReplace(id, p, session) {
+async function handleSearchAndReplace(id, p, session, ctx) {
   if (typeof p.search !== "string" || typeof p.replace !== "string") {
     session.sendError(id, -32602, "search and replace must both be strings");
     return;
@@ -1316,10 +1828,9 @@ async function handleSearchAndReplace(id, p, session) {
     return;
   }
 
-  await acquireSemaphore();
   let releaseNoteLock;
   try {
-    const vaultPath = await getAbsoluteVaultPath();
+    const vaultPath = await getAbsoluteVaultPath(ctx);
     const target = await resolvePatchTarget(vaultPath, p.path);
     releaseNoteLock = await acquireNotePatchLock(target.absolutePath);
 
@@ -1382,7 +1893,6 @@ async function handleSearchAndReplace(id, p, session) {
     }, true);
   } finally {
     if (releaseNoteLock) releaseNoteLock();
-    releaseSemaphore();
   }
 }
 
@@ -1411,6 +1921,8 @@ function applyFixedVaultArgs(args) {
 // Tool dispatch
 // ---------------------------------------------------------------------------
 
+const CONNECTION_FAILURE_PATTERN = /not running|unable to connect|econnrefused|no vault|failed to connect/i;
+
 async function handleToolCall(id, params, session) {
   if (!params || typeof params !== "object") {
     session.sendError(id, -32602, "Invalid params");
@@ -1425,35 +1937,70 @@ async function handleToolCall(id, params, session) {
 
   const p = params.arguments ?? {};
 
-  if (params.name === "obsidian_delete_folder") {
-    await handleDeleteFolder(id, p, session);
-    return;
-  }
-
-  if (params.name === "obsidian_search_and_replace") {
-    await handleSearchAndReplace(id, p, session);
-    return;
-  }
-
-  let cliArgs;
-  try {
-    cliArgs = applyFixedVaultArgs(tool.buildArgs(p));
-  } catch (err) {
-    session.sendError(id, -32602, err instanceof Error ? err.message : String(err));
-    return;
-  }
-
   // Allow per-call timeout override only on the generic escape-hatch tool
-  const timeoutMs = (params.name === "obsidian_cli" && Number.isInteger(p.timeoutMs))
+  const execBudgetMs = (params.name === "obsidian_cli" && Number.isInteger(p.timeoutMs))
     ? Math.max(1000, Math.min(p.timeoutMs, 120000))
-    : DEFAULT_TIMEOUT_MS;
+    : BUDGETS.defaultExecBudgetMs;
 
-  await acquireSemaphore();
+  const sessionKey = session.sessionKey || "stdio";
+  const ctx = createRequestContext({ sessionKey, id, toolName: params.name, execBudgetMs });
+  activeRequests.set(ctx.key, ctx);
+  logEvent("request_accepted", { reqKey: ctx.key, tool: params.name, sessionKey, queued: callQueue.length, active: activeCalls });
+
+  const progressToken = params?._meta?.progressToken;
+  let heartbeat = null;
+  if (progressToken !== undefined && typeof session.sendNotification === "function") {
+    const sendProgress = () => {
+      try {
+        session.sendNotification({ progressToken, progress: ctx.lastProgress });
+        ctx.lastProgress += 1;
+      } catch { /* best-effort; a broken transport shouldn't abort the request */ }
+    };
+    // Fire one immediately (satisfies short-lived requests, which would
+    // otherwise never see a notification before the interval's first tick)
+    // in addition to periodic pings so a client resetting its timeout on
+    // progress never times out a long-but-alive call.
+    sendProgress();
+    heartbeat = setInterval(sendProgress, TIMINGS.heartbeatIntervalMs);
+  }
+
   try {
-    await ensureObsidianReady(DEFAULT_READY_TIMEOUT_MS);
-    const result = await runObsidianCliRaw(cliArgs, timeoutMs);
+    await acquireSemaphore(ctx);
+    logEvent("queue_exit", { reqKey: ctx.key, queueWaitMs: Math.round(ctx.admittedAt - ctx.acceptedAt), active: activeCalls });
+
+    if (params.name === "obsidian_delete_folder") {
+      await handleDeleteFolder(id, p, session, ctx);
+      return;
+    }
+    if (params.name === "obsidian_search_and_replace") {
+      await handleSearchAndReplace(id, p, session, ctx);
+      return;
+    }
+
+    let cliArgs;
+    try {
+      cliArgs = applyFixedVaultArgs(tool.buildArgs(p));
+    } catch (err) {
+      session.sendError(id, -32602, err instanceof Error ? err.message : String(err));
+      return;
+    }
+
+    await ensureObsidianReady(ctx);
+    setPhase(ctx, "executing");
+    logEvent("spawn", { reqKey: ctx.key, tool: params.name });
+    const result = await runObsidianCliRaw(cliArgs, ctx);
+
+    if (result.cancelled) {
+      // Cancellation fired during execution: spawnOnce settles normally
+      // (rather than throwing) so cleanup bookkeeping runs, but per the MCP
+      // cancellation contract this request must still receive no reply.
+      logEvent("request_aborted", { reqKey: ctx.key, reason: "cancelled", totalMs: Math.round(performance.now() - ctx.acceptedAt) });
+      return;
+    }
+
     const isError = result.timedOut || result.code !== 0;
-    if (result.timedOut) {
+
+    if (result.timedOut || CONNECTION_FAILURE_PATTERN.test(result.stderr)) {
       resetObsidianReady();
     }
 
@@ -1465,8 +2012,11 @@ async function handleToolCall(id, params, session) {
             {
               exitCode: result.code,
               timedOut: result.timedOut,
+              cleanup: result.cleanup,
               stdout: trimOutput(result.stdout),
-              stderr: result.stderr.trim() || undefined
+              stderr: result.stderr.trim() || undefined,
+              stdoutTruncated: result.stdoutTruncated || undefined,
+              stderrTruncated: result.stderrTruncated || undefined
             },
             null,
             2
@@ -1475,7 +2025,29 @@ async function handleToolCall(id, params, session) {
       ],
       isError
     });
+    logEvent("request_done", { reqKey: ctx.key, status: isError ? "error" : "ok", classification: result.classification, cleanup: result.cleanup, execMs: Math.round(result.durationMs), totalMs: Math.round(performance.now() - ctx.acceptedAt) });
   } catch (error) {
+    if (error instanceof RequestAbortedError) {
+      logEvent("request_aborted", { reqKey: ctx.key, reason: error.reason, totalMs: Math.round(performance.now() - ctx.acceptedAt) });
+      // Per the MCP cancellation contract, a request that was explicitly
+      // cancelled must not receive a reply at all. Queue/deadline expiry are
+      // not client-initiated cancellation, so those still get an error response.
+      if (error.reason !== "cancelled") {
+        session.sendResponse(id, {
+          content: [{ type: "text", text: `Request ${error.reason}.` }],
+          isError: true
+        });
+      }
+      return;
+    }
+    if (error && error.cleanupDegraded) {
+      logEvent("cleanup_degraded", { reqKey: ctx.key });
+      session.sendResponse(id, {
+        content: [{ type: "text", text: "Server is temporarily degraded due to unresolved subprocess cleanup; try again shortly." }],
+        isError: true
+      });
+      return;
+    }
     resetObsidianReady();
     session.sendResponse(id, {
       content: [
@@ -1487,7 +2059,9 @@ async function handleToolCall(id, params, session) {
       isError: true
     });
   } finally {
-    releaseSemaphore();
+    if (heartbeat) clearInterval(heartbeat);
+    releaseSemaphore(ctx);
+    activeRequests.delete(ctx.key);
   }
 }
 
@@ -1504,7 +2078,21 @@ async function handleMessage(message, session = stdioSession) {
     return;
   }
 
-  if (method === "notifications/initialized" || method === "notifications/cancelled") {
+  if (method === "notifications/initialized") {
+    return;
+  }
+
+  if (method === "notifications/cancelled") {
+    // Always abort with the fixed internal reason "cancelled" — never the
+    // client-supplied `params.reason` free text. That text flows into
+    // RequestAbortedError.reason, which handleToolCall uses to decide
+    // whether to suppress the reply; passing client text through would
+    // break the MCP no-reply-on-cancel contract for any client that fills
+    // in a human-readable reason (e.g. "User requested cancellation").
+    const sessionKey = session.sessionKey || "stdio";
+    const targetKey = `${sessionKey}:${JSON.stringify(params?.requestId)}`;
+    const target = activeRequests.get(targetKey);
+    if (target) target.controller.abort("cancelled");
     return;
   }
 
@@ -1591,7 +2179,7 @@ function startHttpServer(port) {
 
     // --- Universal SSE Transport (/, /sse, /mcp) ---
     if ((pathname === "/sse" || pathname === "/mcp" || (pathname === "/" && acceptsSse)) && req.method === "GET") {
-      const sessionId = req.headers["mcp-session-id"] || Math.random().toString(36).substring(2, 15);
+      const sessionId = req.headers["mcp-session-id"] || crypto.randomUUID();
 
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
@@ -1606,6 +2194,7 @@ function startHttpServer(port) {
       const session = {
         res,
         sessionId,
+        sessionKey: sessionId,
         sendResponse(id, result) {
           res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, result })}\n\n`);
         },
@@ -1613,6 +2202,9 @@ function startHttpServer(port) {
           const errPayload = { code, message };
           if (data !== undefined) errPayload.data = data;
           res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, error: errPayload })}\n\n`);
+        },
+        sendNotification(params) {
+          res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress", params })}\n\n`);
         }
       };
 
@@ -1682,6 +2274,7 @@ function startHttpServer(port) {
 
         let responded = false;
         const syncSession = {
+          sessionKey: crypto.randomUUID(),
           sendResponse(id, result) {
             if (responded) return;
             responded = true;
@@ -1695,6 +2288,11 @@ function startHttpServer(port) {
             if (data !== undefined) errPayload.data = data;
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ jsonrpc: "2.0", id, error: errPayload }));
+          },
+          sendNotification() {
+            // A single synchronous JSON response body cannot also carry a
+            // mid-request progress notification; this transport path is
+            // stateless per request, so notifications are dropped.
           }
         };
 
@@ -1754,6 +2352,7 @@ function startHttpServer(port) {
 
       let responded = false;
       const syncSession = {
+        sessionKey: crypto.randomUUID(),
         sendResponse(id, result) {
           if (responded) return;
           responded = true;
@@ -1767,6 +2366,9 @@ function startHttpServer(port) {
           if (data !== undefined) errPayload.data = data;
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ jsonrpc: "2.0", id, error: errPayload }));
+        },
+        sendNotification() {
+          // Stateless per-request transport: no channel for mid-request notifications.
         }
       };
 
@@ -1804,6 +2406,23 @@ if (require.main === module) {
     port = args[portIndex + 1];
   }
 
+  let shuttingDown = false;
+  async function shutdownGracefully() {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const pending = [...activeRequests.values()].map((ctx) => {
+      ctx.controller.abort("shutdown");
+      const child = ctx.child;
+      if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+      return new Promise((resolve) => {
+        child.once("exit", resolve);
+        setTimeout(resolve, TIMINGS.shutdownGraceMs);
+      });
+    });
+    await Promise.all(pending);
+    process.exit(0);
+  }
+
   if (port) {
     startHttpServer(parseInt(port, 10));
   } else {
@@ -1813,19 +2432,35 @@ if (require.main === module) {
     });
 
     process.stdin.on("end", () => {
-      process.exit(0);
+      shutdownGracefully();
     });
   }
+
+  process.on("SIGINT", shutdownGracefully);
+  process.on("SIGTERM", shutdownGracefully);
 }
 
 module.exports = {
   acquireNotePatchLock,
+  acquireSemaphore,
   buildPatchedContent,
+  classifyExecutable,
+  createRequestContext,
   ensureObsidianReady,
+  getAbsoluteVaultPath,
   getCliCandidates,
   handleDeleteFolder,
+  handleMessage,
+  handleSearchAndReplace,
+  handleToolCall,
   isPathInside,
+  releaseSemaphore,
   resetObsidianReady,
+  resolveExecutablePath,
   resolvePatchTarget,
-  writeFileAtomically
+  RequestAbortedError,
+  spawnOnce,
+  writeFileAtomically,
+  __configureForTests,
+  __getQueueStateForTests
 };

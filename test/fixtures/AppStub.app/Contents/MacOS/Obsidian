@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stub standing in for the real Electron "Obsidian" binary in classification
+# tests. Content is irrelevant: classification matches on basename alone.
+# `exec` (not a plain call) so `sleep` replaces this shell's PID rather than
+# running as an unkillable-by-PID grandchild — tests SIGKILL this PID directly.
+exec sleep 300

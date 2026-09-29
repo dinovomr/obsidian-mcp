@@ -111,6 +111,50 @@ If `OBSIDIAN_CLI_COMMAND` is set, it is always prioritized first. Otherwise, the
 - **Windows**:
   1. `obsidian`, `obsidian.cmd`, `obsidian.exe`, `obsidian.com`, `Obsidian.com`
 
+### Timeouts & Client Deadlines
+
+Every tool call goes through two phases with their own budgets: **queueing**
+(waiting for a free execution slot) and **execution** (readiness check +
+running the CLI + bounded cleanup). Defaults:
+
+| Variable | Description | Default |
+| :--- | :--- | :--- |
+| `OBSIDIAN_MCP_QUEUE_TIMEOUT_MS` | Max time a call may wait for a free slot before it's rejected with `queue_timeout`. | `20000` |
+| `OBSIDIAN_MCP_READY_TIMEOUT_MS` | Max time to wait for Obsidian to respond to a readiness check once admitted. | `45000` |
+| `OBSIDIAN_MCP_MAX_QUEUE` | Max number of calls allowed to wait in the queue before new calls are rejected as `overloaded`. | `16` |
+| `OBSIDIAN_MCP_LOG` | Set to `info` or `debug` to emit structured, content-free diagnostics (phase timings, PIDs, exit signals) to stderr. | `off` |
+
+A single tool call's CLI execution is bounded separately (a 30s exec budget by
+default, or up to 120s via `timeoutMs` on the `obsidian_cli` escape-hatch
+tool). Once a call is *admitted* past the queue, it is guaranteed its full
+readiness + execution + cleanup budget regardless of how long it waited
+beforehand. Counting queue wait, the readiness check, the exec budget, and
+bounded subprocess cleanup (SIGTERM grace + SIGKILL wait + stream drain), a
+worst-case call can legitimately take **around 100s with defaults** to
+resolve — or around 190s if a caller opts into the escape hatch's 120s
+`timeoutMs`.
+
+**Your MCP client's own request timeout must be longer than this**, or it
+will abandon the call before the server replies. Two ways to handle that:
+
+- **Progress notifications (preferred):** if your client sends
+  `_meta.progressToken` on `tools/call`, this server emits
+  `notifications/progress` roughly every 5s for the life of the request. A
+  client that resets its own timeout on progress notifications will not
+  time out a long-but-alive call.
+- **Static timeout:** if your client doesn't support progress tokens,
+  configure its request timeout to comfortably exceed
+  `OBSIDIAN_MCP_QUEUE_TIMEOUT_MS + OBSIDIAN_MCP_READY_TIMEOUT_MS` plus the
+  30s exec budget (defaults: ~100s; more if you raise `timeoutMs` on
+  `obsidian_cli`). A client timeout shorter than this will
+  abandon calls the server is still actively working on — the server has no
+  way to know the client gave up, so it finishes the call on its own
+  schedule but the reply goes nowhere. If the abandoned call's subprocess
+  can't be confirmed killed in time, its result is reported internally as
+  `cleanup: "unconfirmed"` (or `"unconfirmed_unsignaled"` for Obsidian's own
+  app process, which this server never signals) rather than silently
+  dropped.
+
 ---
 
 ## Client Setup Examples
