@@ -138,3 +138,9 @@ dist
 backup/
 .mcp.json
 .env*
+
+# ephori
+.ephori/
+
+# headroom
+*/.headroom*

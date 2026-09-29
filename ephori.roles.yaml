@@ -1,0 +1,8 @@
+# Adapter that drafts the plan.
+plan_creator: claude
+# Ordered list of adapters that review the plan; at least one is required.
+reviewers: [codex]
+# Maximum number of revise/re-review cycles before a run ends needs_review.
+max_revision_iterations: 2
+# Maximum interaction rounds (questions/approvals) per logical step.
+max_interaction_rounds: 3

@@ -1,0 +1,8 @@
+# Copy to ephori.config.yaml and choose a directory within this project's .ephori/.
+plan_store:
+  filesystem:
+    path: .ephori/runs/
+# Additional regular expressions used to redact secrets before display or storage.
+# Replace these illustrative patterns with patterns for your own credentials.
+secret_patterns:
+  - 'EXAMPLE_SECRET_[A-Za-z0-9_-]+'
