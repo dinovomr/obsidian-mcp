@@ -244,11 +244,11 @@ In your MCP settings configuration (`mcpSettings.json` or `.vscode/mcp.json`):
 - **`obsidian_note_read`**: Read full markdown content of a note.
   - Arguments: `file` (string, wikilink resolution), `path` (string, vault-relative path).
 - **`obsidian_note_create`**: Create a new note.
-  - Arguments: `name` (string), `path` (string), `content` (string), `template` (string), `overwrite` (boolean), `open` (boolean), `newtab` (boolean).
+  - Arguments: `name` (string), `path` (string), `content` (string), `raw` (boolean), `template` (string), `overwrite` (boolean), `open` (boolean), `newtab` (boolean).
 - **`obsidian_note_append`**: Append content to a note (targets active note if file/path omitted).
-  - Arguments: `content` (string, required), `file` (string), `path` (string), `inline` (boolean).
+  - Arguments: `content` (string, required), `raw` (boolean), `heading` (string), `file` (string), `path` (string), `inline` (boolean).
 - **`obsidian_note_prepend`**: Prepend content to a note.
-  - Arguments: `content` (string, required), `file` (string), `path` (string), `inline` (boolean).
+  - Arguments: `content` (string, required), `raw` (boolean), `heading` (string), `file` (string), `path` (string), `inline` (boolean).
 - **`obsidian_note_move`**: Move a note or folder (internal links auto-updated).
   - Arguments: `destination` (string, required), `file` (string), `path` (string).
 - **`obsidian_note_rename`**: Rename a note (internal links auto-updated).
@@ -270,9 +270,9 @@ In your MCP settings configuration (`mcpSettings.json` or `.vscode/mcp.json`):
 - **`obsidian_daily_read`**: Read today's daily note content.
 - **`obsidian_daily_path`**: Get file path of today's daily note.
 - **`obsidian_daily_append`**: Append content to today's daily note.
-  - Arguments: `content` (string, required), `paneType` (`"tab"` \| `"split"` \| `"window"`), `inline` (boolean), `open` (boolean).
+  - Arguments: `content` (string, required), `raw` (boolean), `heading` (string), `paneType` (`"tab"` \| `"split"` \| `"window"`), `inline` (boolean), `open` (boolean).
 - **`obsidian_daily_prepend`**: Prepend content to today's daily note.
-  - Arguments: `content` (string, required), `paneType` (`"tab"` \| `"split"` \| `"window"`), `inline` (boolean), `open` (boolean).
+  - Arguments: `content` (string, required), `raw` (boolean), `heading` (string), `paneType` (`"tab"` \| `"split"` \| `"window"`), `inline` (boolean), `open` (boolean).
 
 ### 4. Tags & Links
 - **`obsidian_tags_list`**: List all tags or tags in a note.
@@ -289,6 +289,8 @@ In your MCP settings configuration (`mcpSettings.json` or `.vscode/mcp.json`):
 ### 5. Properties (Frontmatter)
 - **`obsidian_properties`**: List properties in the vault or a note.
   - Arguments: `file` (string), `path` (string), `name` (string), `sort` (`"count"`), `total` (boolean), `counts` (boolean), `active` (boolean), `format` (`"yaml"` \| `"json"` \| `"tsv"`).
+- **`obsidian_property_read`**: Read a frontmatter property value from a note.
+  - Arguments: `name` (string, required), `file` (string), `path` (string).
 - **`obsidian_property_set`**: Set or update frontmatter property.
   - Arguments: `name` (string, required), `value` (string, required), `type` (`"text"` \| `"list"` \| `"number"` \| `"checkbox"` \| `"date"` \| `"datetime"`), `file` (string), `path` (string).
 - **`obsidian_property_remove`**: Remove frontmatter property.
@@ -297,6 +299,8 @@ In your MCP settings configuration (`mcpSettings.json` or `.vscode/mcp.json`):
 ### 6. Tasks, Outline & Word Count
 - **`obsidian_tasks`**: Query tasks across the vault or within a note.
   - Arguments: `file` (string), `path` (string), `status` (string), `total` (boolean), `done` (boolean), `todo` (boolean), `verbose` (boolean), `active` (boolean), `daily` (boolean), `format` (`"json"` \| `"tsv"` \| `"csv"`).
+- **`obsidian_task`**: Show or update a specific task in a note or daily note.
+  - Arguments: `ref` (string, `path:line`), `file` (string), `path` (string), `line` (integer), `toggle` (boolean), `done` (boolean), `todo` (boolean), `daily` (boolean), `status` (string).
 - **`obsidian_outline`**: Get heading outline and structure of a note.
   - Arguments: `file` (string), `path` (string), `format` (`"tree"` \| `"md"` \| `"json"`), `total` (boolean).
 - **`obsidian_wordcount`**: Count words/characters in a note or the entire vault.
@@ -305,6 +309,8 @@ In your MCP settings configuration (`mcpSettings.json` or `.vscode/mcp.json`):
 ### 7. Templates & Vault Metadata
 - **`obsidian_templates_list`**: List all available templates.
   - Arguments: `total` (boolean).
+- **`obsidian_template_read`**: Read template content, optionally resolving variables.
+  - Arguments: `name` (string, required), `resolve` (boolean), `title` (string).
 - **`obsidian_template_insert`**: Insert a template into the active note.
   - Arguments: `name` (string, required).
 - **`obsidian_vaults_list`**: List known vaults.

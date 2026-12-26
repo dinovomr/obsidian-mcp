@@ -300,6 +300,7 @@ const TOOLS = [
         name: { type: "string", description: "Note title / filename" },
         path: { type: "string", description: "Exact file path from vault root, e.g. 'Projects/MyNote.md'" },
         content: { type: "string", description: "Initial markdown content" },
+        raw: { type: "boolean", description: "Keep backslashes in content as typed (do not interpret \\n or \\t)" },
         template: { type: "string", description: "Template name to apply" },
         overwrite: { type: "boolean", description: "Overwrite if the note already exists" },
         open: { type: "boolean", description: "Open the file after creating" },
@@ -311,6 +312,7 @@ const TOOLS = [
       "create",
       ...(p.path ? [`path=${p.path}`] : p.name ? [`name=${p.name}`] : []),
       ...(p.content !== undefined ? [`content=${p.content}`] : []),
+      ...(p.raw ? ["raw"] : []),
       ...(p.template ? [`template=${p.template}`] : []),
       ...(p.overwrite ? ["overwrite"] : []),
       ...(p.open ? ["open"] : []),
@@ -324,6 +326,8 @@ const TOOLS = [
       type: "object",
       properties: {
         content: { type: "string", description: "Markdown content to append. Use \\n for newlines." },
+        raw: { type: "boolean", description: "Keep backslashes in content as typed (do not interpret \\n or \\t)" },
+        heading: { type: "string", description: "Target heading section to append under" },
         file: { type: "string", description: "Note name (wikilink resolution)" },
         path: { type: "string", description: "Exact path from vault root" },
         inline: { type: "boolean", description: "Omit trailing newline after the appended content" }
@@ -334,6 +338,8 @@ const TOOLS = [
     buildArgs: (p) => [
       "append",
       `content=${p.content}`,
+      ...(p.raw ? ["raw"] : []),
+      ...(p.heading ? [`heading=${p.heading}`] : []),
       ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
       ...(p.inline ? ["inline"] : [])
     ]
@@ -345,6 +351,8 @@ const TOOLS = [
       type: "object",
       properties: {
         content: { type: "string", description: "Markdown content to prepend. Use \\n for newlines." },
+        raw: { type: "boolean", description: "Keep backslashes in content as typed (do not interpret \\n or \\t)" },
+        heading: { type: "string", description: "Target heading section to prepend under" },
         file: { type: "string", description: "Note name (wikilink resolution)" },
         path: { type: "string", description: "Exact path from vault root" },
         inline: { type: "boolean", description: "Omit trailing newline after the prepended content" }
@@ -355,6 +363,8 @@ const TOOLS = [
     buildArgs: (p) => [
       "prepend",
       `content=${p.content}`,
+      ...(p.raw ? ["raw"] : []),
+      ...(p.heading ? [`heading=${p.heading}`] : []),
       ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
       ...(p.inline ? ["inline"] : [])
     ]
@@ -496,6 +506,8 @@ const TOOLS = [
       type: "object",
       properties: {
         content: { type: "string", description: "Markdown content to append. Use \\n for newlines." },
+        raw: { type: "boolean", description: "Keep backslashes in content as typed (do not interpret \\n or \\t)" },
+        heading: { type: "string", description: "Target heading section to append under" },
         paneType: { type: "string", enum: PANE_TYPES, description: "Pane type to open in" },
         inline: { type: "boolean", description: "Omit trailing newline after appended content" },
         open: { type: "boolean", description: "Open the daily note after appending" }
@@ -506,6 +518,8 @@ const TOOLS = [
     buildArgs: (p) => [
       "daily:append",
       `content=${p.content}`,
+      ...(p.raw ? ["raw"] : []),
+      ...(p.heading ? [`heading=${p.heading}`] : []),
       ...(p.paneType ? [`paneType=${p.paneType}`] : []),
       ...(p.inline ? ["inline"] : []),
       ...(p.open ? ["open"] : [])
@@ -518,6 +532,8 @@ const TOOLS = [
       type: "object",
       properties: {
         content: { type: "string", description: "Markdown content to prepend. Use \\n for newlines." },
+        raw: { type: "boolean", description: "Keep backslashes in content as typed (do not interpret \\n or \\t)" },
+        heading: { type: "string", description: "Target heading section to prepend under" },
         paneType: { type: "string", enum: PANE_TYPES, description: "Pane type to open in" },
         inline: { type: "boolean", description: "Omit trailing newline after prepended content" },
         open: { type: "boolean", description: "Open the daily note after prepending" }
@@ -528,6 +544,8 @@ const TOOLS = [
     buildArgs: (p) => [
       "daily:prepend",
       `content=${p.content}`,
+      ...(p.raw ? ["raw"] : []),
+      ...(p.heading ? [`heading=${p.heading}`] : []),
       ...(p.paneType ? [`paneType=${p.paneType}`] : []),
       ...(p.inline ? ["inline"] : []),
       ...(p.open ? ["open"] : [])
@@ -666,6 +684,25 @@ const TOOLS = [
     ]
   },
   {
+    name: "obsidian_property_read",
+    description: "Read a frontmatter property value from a note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Property key name" },
+        file: { type: "string", description: "Note name" },
+        path: { type: "string", description: "Exact path from vault root" }
+      },
+      required: ["name"],
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "property:read",
+      `name=${p.name}`,
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : [])
+    ]
+  },
+  {
     name: "obsidian_property_set",
     description: "Set a frontmatter property on a note.",
     inputSchema: {
@@ -741,6 +778,36 @@ const TOOLS = [
       ...(p.format ? [`format=${p.format}`] : [])
     ]
   },
+  {
+    name: "obsidian_task",
+    description: "Show or update a specific task in a note or daily note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ref: { type: "string", description: "Task reference in 'path:line' format" },
+        file: { type: "string", description: "Note name" },
+        path: { type: "string", description: "Exact path from vault root" },
+        line: { type: "integer", minimum: 1, description: "Line number of the task" },
+        toggle: { type: "boolean", description: "Toggle task status" },
+        done: { type: "boolean", description: "Mark task as done" },
+        todo: { type: "boolean", description: "Mark task as todo" },
+        daily: { type: "boolean", description: "Target today's daily note" },
+        status: { type: "string", description: "Set task status character (e.g. 'x', ' ', '/')" }
+      },
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "task",
+      ...(p.ref ? [`ref=${p.ref}`] : []),
+      ...(p.path ? [`path=${p.path}`] : p.file ? [`file=${p.file}`] : []),
+      ...(p.line !== undefined ? [`line=${p.line}`] : []),
+      ...(p.toggle ? ["toggle"] : []),
+      ...(p.done ? ["done"] : []),
+      ...(p.todo ? ["todo"] : []),
+      ...(p.daily ? ["daily"] : []),
+      ...(p.status !== undefined ? [`status=${p.status}`] : [])
+    ]
+  },
 
   // ── Outline & Wordcount ──────────────────────────────────────────────────
   {
@@ -796,6 +863,26 @@ const TOOLS = [
       additionalProperties: false
     },
     buildArgs: (p) => ["templates", ...(p.total ? ["total"] : [])]
+  },
+  {
+    name: "obsidian_template_read",
+    description: "Read the content of a template, optionally resolving template variables.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Template name" },
+        resolve: { type: "boolean", description: "Resolve template variables" },
+        title: { type: "string", description: "Title to use for variable resolution" }
+      },
+      required: ["name"],
+      additionalProperties: false
+    },
+    buildArgs: (p) => [
+      "template:read",
+      `name=${p.name}`,
+      ...(p.resolve ? ["resolve"] : []),
+      ...(p.title ? [`title=${p.title}`] : [])
+    ]
   },
   {
     name: "obsidian_search_and_replace",
@@ -896,7 +983,7 @@ const TOOLS = [
         args: {
           type: "array",
           items: { type: "string" },
-          description: "CLI tokens after the executable name, e.g. ['search:context', 'query=meeting', 'context=3']"
+          description: "CLI tokens after the executable name, e.g. ['search:context', 'query=meeting', 'limit=10']"
         },
         timeoutMs: {
           type: "integer",
@@ -1921,7 +2008,7 @@ function applyFixedVaultArgs(args) {
 // Tool dispatch
 // ---------------------------------------------------------------------------
 
-const CONNECTION_FAILURE_PATTERN = /not running|unable to connect|econnrefused|no vault|failed to connect/i;
+const CONNECTION_FAILURE_PATTERN = /not running|unable to connect|unable to find obsidian|econnrefused|no vault|failed to connect/i;
 
 async function handleToolCall(id, params, session) {
   if (!params || typeof params !== "object") {
@@ -2445,6 +2532,7 @@ module.exports = {
   acquireSemaphore,
   buildPatchedContent,
   classifyExecutable,
+  CONNECTION_FAILURE_PATTERN,
   createRequestContext,
   ensureObsidianReady,
   getAbsoluteVaultPath,
@@ -2460,6 +2548,7 @@ module.exports = {
   resolvePatchTarget,
   RequestAbortedError,
   spawnOnce,
+  TOOL_MAP,
   writeFileAtomically,
   __configureForTests,
   __getQueueStateForTests
