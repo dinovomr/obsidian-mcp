@@ -7,7 +7,7 @@ const { spawn } = require("child_process");
 const { performance } = require("perf_hooks");
 
 const SERVER_NAME = "obsidian-cli-mcp";
-const SERVER_VERSION = "0.4.0";
+const SERVER_VERSION = require("./package.json").version;
 const SUPPORTED_PROTOCOL_VERSIONS = ["2024-11-05","2024-10-07","2025-11-25","2025-06-18","2025-03-26"];
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const MAX_HTTP_BODY_BYTES = 10 * 1024 * 1024;
@@ -2230,7 +2230,7 @@ const http = require("http");
 
 const activeSessions = new Map();
 
-function startHttpServer(port) {
+function startHttpServer(port, host = process.env.HOST || "127.0.0.1") {
   const server = http.createServer(async (req, res) => {
     // Enable CORS
     res.setHeader("Access-Control-Allow-Origin", "*");
@@ -2475,8 +2475,8 @@ function startHttpServer(port) {
     res.end("Not Found");
   });
 
-  server.listen(port, () => {
-    console.error(`obsidian-cli-mcp server running on HTTP port ${port}`);
+  server.listen(port, host, () => {
+    console.error(`obsidian-cli-mcp server running on http://${host}:${port}`);
   });
 }
 

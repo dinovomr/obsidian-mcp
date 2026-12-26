@@ -138,9 +138,16 @@ dist
 backup/
 .mcp.json
 .env*
+!.env.example
 
 # ephori
 .ephori/
 
 # headroom
 */.headroom*
+
+# Local AI / dev tooling
+.serena/
+.claude/
+ephori.config.yaml
+ephori.roles.yaml

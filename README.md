@@ -7,7 +7,7 @@ A high-performance Model Context Protocol (MCP) server that exposes the Obsidian
 ## Features
 
 - **Dual Transport Modes**: Supports both standard input/output (**stdio**) and **HTTP / SSE** (Streamable HTTP & standard Server-Sent Events).
-- **23+ Specialized Tools**: Direct support for files, folders, notes, search, daily notes, tags, links, backlinks, properties (frontmatter), tasks, outlines, word count, templates, and vault metadata.
+- **30+ Specialized Tools**: Direct support for files, folders, notes, search, daily notes, tags, links, backlinks, properties (frontmatter), tasks, outlines, word count, templates, and vault metadata.
 - **Native CLI Escape Hatch**: Run any arbitrary Obsidian CLI command via `obsidian_cli`.
 - **Safe Search & Replace**: Atomic, verified in-note search and replace with conflict detection.
 - **Safe Directory Operations**: Safe recursive folder deletion tool (`obsidian_delete_folder`) strictly bounded to the vault root.
@@ -76,6 +76,8 @@ PORT=3000 node obsidian-cli-mcp.js
 
 ### HTTP Endpoints
 
+> **Security Note:** HTTP mode has no built-in authentication and binds to `127.0.0.1` by default (override with `HOST`). Because `obsidian_cli` can run arbitrary Obsidian CLI commands, do not expose the HTTP server to untrusted networks without placing it behind an authenticated reverse proxy.
+
 When running in HTTP mode, the server exposes the following endpoints (with full CORS support):
 
 | Endpoint | Method | Description |
@@ -96,6 +98,7 @@ You can configure the server using environment variables or a `.env` file in the
 | `OBSIDIAN_VAULT_PATH` / `OBSIDIAN_VAULT` | Absolute path or name of the Obsidian vault to pin for all operations. | Auto-detected / Active vault |
 | `OBSIDIAN_CLI_COMMAND` | Custom path or executable name for the Obsidian CLI binary. | Auto-detected |
 | `PORT` | Port number to run the HTTP/SSE server. | *(stdio mode if unset)* |
+| `HOST` | Interface address for the HTTP/SSE server to bind to. | `127.0.0.1` |
 
 ### How Command Resolution Works
 

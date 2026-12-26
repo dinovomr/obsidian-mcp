@@ -1,10 +1,18 @@
 {
   "name": "obsidian-mcp",
   "version": "1.0.0",
-  "description": "",
+  "description": "Model Context Protocol (MCP) server wrapping the official Obsidian CLI for AI assistants",
   "main": "obsidian-cli-mcp.js",
   "bin": {
     "obsidian-mcp": "./obsidian-cli-mcp.js"
+  },
+  "files": [
+    "obsidian-cli-mcp.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
   },
   "scripts": {
     "test": "node --test \"test/**/*.test.js\""
@@ -13,8 +21,15 @@
     "type": "git",
     "url": "git+https://github.com/dinovomr/obsidian-mcp.git"
   },
-  "keywords": [],
-  "author": "",
+  "keywords": [
+    "obsidian",
+    "mcp",
+    "model-context-protocol",
+    "obsidian-cli",
+    "ai",
+    "claude"
+  ],
+  "author": "Matt Dinovo",
   "license": "ISC",
   "type": "commonjs",
   "bugs": {
