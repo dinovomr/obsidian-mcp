@@ -1,5 +1,9 @@
 # Obsidian MCP Server (`obsidian-cli-mcp`)
 
+[![CI](https://github.com/dinovomr/obsidian-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/dinovomr/obsidian-mcp/actions/workflows/ci.yml)
+[![License: ISC](https://img.shields.io/badge/License-ISC-blue.svg)](./LICENSE)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen.svg)](./package.json)
+
 A high-performance Model Context Protocol (MCP) server that exposes the Obsidian Command Line Interface (CLI) and note management utilities as MCP tools for AI assistants (Claude, VS Code, Cursor, Cline, Roo Code, and more).
 
 ---
