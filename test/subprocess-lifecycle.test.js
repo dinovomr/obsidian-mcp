@@ -44,6 +44,16 @@ test("classifyExecutable: a native binary with a different basename in the same 
   assert.equal(classifyExecutable(copyPath), "safe_native");
 });
 
+test("classifyExecutable: a Linux ELF binary named obsidian-cli is safe_native", async (t) => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "obsidian-mcp-classify-elf-"));
+  const elfPath = path.join(dir, "obsidian-cli");
+  await fsp.writeFile(elfPath, Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
+  await fsp.chmod(elfPath, 0o755);
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+
+  assert.equal(classifyExecutable(elfPath), "safe_native");
+});
+
 test("classifyExecutable: the real obsidian-cli binary is safe_native (skipped if not installed)", (t) => {
   const realPath = "/Applications/Obsidian.app/Contents/MacOS/obsidian-cli";
   if (!fs.existsSync(realPath)) {

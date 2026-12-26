@@ -1235,9 +1235,10 @@ function sleep(ms) {
 
 const APP_BACKED_BASENAMES = new Set(["obsidian", "obsidian.exe"]);
 const SCRIPT_EXTENSIONS = new Set([".sh", ".cmd", ".bat", ".ps1"]);
-const MACHO_MAGICS = new Set([
-  0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, // thin 32/64-bit, both byte orders
-  0xcafebabe, 0xbebafeca, 0xcafebabf, 0xbfbafeca  // fat/universal 32/64-bit, both byte orders
+const NATIVE_MAGICS = new Set([
+  0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, // Mach-O thin 32/64-bit, both byte orders
+  0xcafebabe, 0xbebafeca, 0xcafebabf, 0xbfbafeca, // Mach-O fat/universal 32/64-bit, both byte orders
+  0x7f454c46                                      // ELF (Linux native binary)
 ]);
 
 const resolvedPathCache = new Map(); // raw command string -> resolved realpath | null
@@ -1287,7 +1288,7 @@ function classifyExecutable(resolvedPath) {
     classification = "unknown";
   } else {
     const magic = readMagicUInt32BE(resolvedPath);
-    classification = magic !== null && MACHO_MAGICS.has(magic) ? "safe_native" : "unknown";
+    classification = magic !== null && NATIVE_MAGICS.has(magic) ? "safe_native" : "unknown";
   }
 
   classificationCache.set(resolvedPath, classification);
