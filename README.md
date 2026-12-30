@@ -4,7 +4,7 @@
 [![License: ISC](https://img.shields.io/badge/License-ISC-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen.svg)](./package.json)
 
-A high-performance Model Context Protocol (MCP) server that exposes the Obsidian Command Line Interface (CLI) and note management utilities as MCP tools for AI assistants (Claude, VS Code, Cursor, Cline, Roo Code, and more).
+A high-performance Model Context Protocol (MCP) server that exposes the [Obsidian](https://obsidian.md) [Command Line Interface (CLI)](https://help.obsidian.md/cli) and note management utilities as MCP tools for AI assistants (Claude, VS Code, Cursor, Cline, Roo Code, and more).
 
 ---
 
@@ -24,8 +24,8 @@ A high-performance Model Context Protocol (MCP) server that exposes the Obsidian
 ## Prerequisites
 
 1. **Node.js**: v18.0.0 or higher.
-2. **Obsidian Desktop App**: Installed and running.
-3. **Obsidian CLI Enabled**:
+2. **[Obsidian Desktop App](https://obsidian.md/download)**: Installed and running.
+3. **[Obsidian CLI](https://help.obsidian.md/cli) Enabled**:
    - Open Obsidian.
    - Navigate to **Settings** > **General** > **Command-line interface**.
    - Enable the CLI toggle.
@@ -33,6 +33,22 @@ A high-performance Model Context Protocol (MCP) server that exposes the Obsidian
 ---
 
 ## Installation
+
+### Using `npx` (Recommended)
+
+No installation required:
+
+```bash
+npx -y @swiftus/obsidian-cli-mcp
+```
+
+Or install globally:
+
+```bash
+npm install -g @swiftus/obsidian-cli-mcp
+```
+
+### From Source
 
 Clone the repository and install dependencies:
 
@@ -53,7 +69,7 @@ npm install
 When no port is specified, the server communicates over standard I/O using framed JSON-RPC (`Content-Length` headers) with raw newline-delimited JSON fallback.
 
 ```bash
-node obsidian-cli-mcp.js
+npx -y @swiftus/obsidian-cli-mcp
 ```
 
 ### 2. HTTP / SSE Mode
@@ -62,20 +78,22 @@ To run as an HTTP server, pass a port using the command line switch or the `PORT
 
 #### CLI Switches:
 - `-p <port>` or `--port <port>`: Start HTTP server on the specified port.
+- `-v` or `--version`: Print version and exit.
+- `-h` or `--help`: Print usage information and exit.
 
 ```bash
 # Using -p
-node obsidian-cli-mcp.js -p 3000
+npx -y @swiftus/obsidian-cli-mcp -p 3000
 
 # Using --port
-node obsidian-cli-mcp.js --port 8080
+npx -y @swiftus/obsidian-cli-mcp --port 8080
 ```
 
 #### Environment Variable:
 - `PORT=<port>`: Start HTTP server on the specified port.
 
 ```bash
-PORT=3000 node obsidian-cli-mcp.js
+PORT=3000 npx -y @swiftus/obsidian-cli-mcp
 ```
 
 ### HTTP Endpoints
@@ -178,8 +196,8 @@ Edit your Claude Desktop configuration file:
 {
   "mcpServers": {
     "obsidian": {
-      "command": "node",
-      "args": ["/absolute/path/to/obsidian-mcp/obsidian-cli-mcp.js"],
+      "command": "npx",
+      "args": ["-y", "@swiftus/obsidian-cli-mcp"],
       "env": {
         "OBSIDIAN_VAULT_PATH": "/Users/you/Documents/MyVault"
       }
@@ -188,14 +206,16 @@ Edit your Claude Desktop configuration file:
 }
 ```
 
+> If running from a local source checkout instead of `npx`, set `"command": "node"` and `"args": ["/absolute/path/to/obsidian-mcp/obsidian-cli-mcp.js"]`.
+
 #### With Custom Binary Override (e.g. Windows)
 
 ```json
 {
   "mcpServers": {
     "obsidian": {
-      "command": "node",
-      "args": ["C:\\path\\to\\obsidian-mcp\\obsidian-cli-mcp.js"],
+      "command": "npx",
+      "args": ["-y", "@swiftus/obsidian-cli-mcp"],
       "env": {
         "OBSIDIAN_CLI_COMMAND": "obsidian.cmd",
         "OBSIDIAN_VAULT_PATH": "C:\\Users\\you\\Documents\\MyVault"
@@ -207,7 +227,7 @@ Edit your Claude Desktop configuration file:
 
 #### HTTP / SSE Mode
 
-If you are running the server in the background on port `3000` (`node obsidian-cli-mcp.js --port 3000`):
+If you are running the server in the background on port `3000` (`npx -y @swiftus/obsidian-cli-mcp --port 3000`):
 
 ```json
 {
@@ -229,8 +249,8 @@ In your MCP settings configuration (`mcpSettings.json` or `.vscode/mcp.json`):
 {
   "mcpServers": {
     "obsidian": {
-      "command": "node",
-      "args": ["/absolute/path/to/obsidian-mcp/obsidian-cli-mcp.js"],
+      "command": "npx",
+      "args": ["-y", "@swiftus/obsidian-cli-mcp"],
       "env": {
         "OBSIDIAN_VAULT_PATH": "/path/to/your/vault"
       }

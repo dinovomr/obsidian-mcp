@@ -2487,6 +2487,31 @@ function startHttpServer(port, host = process.env.HOST || "127.0.0.1") {
 
 if (require.main === module) {
   const args = process.argv.slice(2);
+
+  if (args.includes("--version") || args.includes("-v")) {
+    console.log(`${SERVER_NAME} ${SERVER_VERSION}`);
+    process.exit(0);
+  }
+
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(`Usage: npx -y @swiftus/obsidian-cli-mcp [options]
+
+Model Context Protocol (MCP) server wrapping the official Obsidian CLI.
+Runs in stdio mode by default when no port is specified.
+
+Options:
+  -p, --port <port>  Start HTTP/SSE server on the specified port
+  -v, --version      Print version and exit
+  -h, --help         Print this help message and exit
+
+Environment variables:
+  OBSIDIAN_VAULT_PATH   Absolute path or name of the Obsidian vault to pin
+  OBSIDIAN_CLI_COMMAND  Custom path or executable name for the Obsidian CLI
+  PORT                  Port number for HTTP/SSE mode
+  HOST                  Bind address for HTTP/SSE mode (default: 127.0.0.1)`);
+    process.exit(0);
+  }
+
   const portIndex = args.indexOf("--port") !== -1 ? args.indexOf("--port") : args.indexOf("-p");
   let port = process.env.PORT;
 

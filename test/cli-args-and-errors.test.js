@@ -1,7 +1,11 @@
 const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
+const path = require("node:path");
 const test = require("node:test");
 
 const { CONNECTION_FAILURE_PATTERN, TOOL_MAP } = require("../obsidian-cli-mcp.js");
+const pkg = require("../package.json");
+const ENTRYPOINT = path.join(__dirname, "..", "obsidian-cli-mcp.js");
 
 test("CONNECTION_FAILURE_PATTERN matches Obsidian CLI 1.16.2 unreachable stderr", () => {
   assert.equal(
@@ -107,4 +111,21 @@ test("obsidian_template_read builds expected args with optional resolve and titl
     tool.buildArgs({ name: "Meeting", resolve: true, title: "Weekly Sync" }),
     ["template:read", "name=Meeting", "resolve", "title=Weekly Sync"]
   );
+});
+
+test("CLI --version prints server name and package version", () => {
+  const output = execFileSync(process.execPath, [ENTRYPOINT, "--version"], {
+    encoding: "utf8"
+  }).trim();
+  assert.equal(output, `obsidian-cli-mcp ${pkg.version}`);
+});
+
+test("CLI --help prints usage with key flags", () => {
+  const output = execFileSync(process.execPath, [ENTRYPOINT, "--help"], {
+    encoding: "utf8"
+  });
+  assert.match(output, /Usage:/);
+  assert.match(output, /--port/);
+  assert.match(output, /--version/);
+  assert.match(output, /--help/);
 });
