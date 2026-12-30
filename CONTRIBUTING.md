@@ -4,7 +4,7 @@ Thanks for contributing to `obsidian-mcp`!
 
 ## Setup
 
-- Node.js `>=18.0.0`
+- Node.js `>=22.0.0`
 - Install dependencies: `npm install`
 
 ## Running Tests

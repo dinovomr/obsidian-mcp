@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dinovomr/obsidian-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/dinovomr/obsidian-mcp/actions/workflows/ci.yml)
 [![License: ISC](https://img.shields.io/badge/License-ISC-blue.svg)](./LICENSE)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen.svg)](./package.json)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen.svg)](./package.json)
 
 A high-performance Model Context Protocol (MCP) server that exposes the [Obsidian](https://obsidian.md) [Command Line Interface (CLI)](https://help.obsidian.md/cli) and note management utilities as MCP tools for AI assistants (Claude, VS Code, Cursor, Cline, Roo Code, and more).
 
@@ -23,7 +23,7 @@ A high-performance Model Context Protocol (MCP) server that exposes the [Obsidia
 
 ## Prerequisites
 
-1. **Node.js**: v18.0.0 or higher.
+1. **Node.js**: v22.0.0 or higher.
 2. **[Obsidian Desktop App](https://obsidian.md/download)**: Installed and running.
 3. **[Obsidian CLI](https://help.obsidian.md/cli) Enabled**:
    - Open Obsidian.
