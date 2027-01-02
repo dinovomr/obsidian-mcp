@@ -1,6 +1,6 @@
 {
   "name": "@swiftus/obsidian-cli-mcp",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Model Context Protocol (MCP) server wrapping the official Obsidian CLI for AI assistants",
   "main": "obsidian-cli-mcp.js",
   "bin": {
